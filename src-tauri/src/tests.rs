@@ -263,4 +263,46 @@ async fn query_redaction_and_control_api() {
     let _ = std::fs::remove_dir(dir);
 }
 
+#[test]
+fn update_manifest_and_web_fallback_parsing() {
+    let manifest = serde_json::json!({
+        "version": "0.3.0",
+        "tag": "v0.3.0",
+        "commit": "abcdef1",
+        "release_name": "FlowLens v0.3.0",
+        "notes": "release notes",
+        "published_at": "2026-12-21T15:00:00Z",
+        "release_url": "https://github.com/qianyu296/FlowLens/releases/tag/v0.3.0",
+        "download_url": "https://github.com/qianyu296/FlowLens/releases/download/v0.3.0/FlowLens_0.3.0_x64-setup.exe"
+    });
+    let res = super::eval_manifest_update(&manifest, "0.2.0", (0, 2, 0)).unwrap();
+    assert_eq!(res["has_update"], true);
+    assert_eq!(res["latest_version"], "v0.3.0");
+
+    let atom = r#"
+<feed>
+  <entry>
+    <updated>2026-12-21T15:12:35Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/qianyu296/FlowLens/releases/tag/v0.2.0"/>
+    <title>FlowLens v0.2.0</title>
+  </entry>
+  <entry>
+    <updated>2026-12-21T14:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/qianyu296/FlowLens/releases/tag/latest"/>
+    <title>FlowLens 最新开发版</title>
+  </entry>
+</feed>
+"#;
+    let entries = super::parse_releases_atom(atom);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0, "v0.2.0");
+    assert_eq!(entries[0].1, "FlowLens v0.2.0");
+
+    let html = r#"<a href="/qianyu296/FlowLens/releases/download/v0.2.0/flowlens-cli.exe">cli</a><a href="/qianyu296/FlowLens/releases/download/v0.2.0/FlowLens_0.2.0_x64-setup.exe">setup</a>"#;
+    let url = super::extract_setup_download_url(html, "v0.2.0").unwrap();
+    assert_eq!(
+        url,
+        "https://github.com/qianyu296/FlowLens/releases/download/v0.2.0/FlowLens_0.2.0_x64-setup.exe"
+    );
+}
 

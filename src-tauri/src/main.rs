@@ -311,20 +311,216 @@ fn update_client(direct: bool) -> Res<reqwest::Client> {
     b.build().map_err(err)
 }
 
-#[tauri::command]
-async fn check_update() -> Res<Value> {
-    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=5");
-    let resp = match update_client(true)?.get(&url).send().await {
-        Ok(r) => r,
-        Err(_) => update_client(false)?.get(&url).send().await.map_err(err)?,
+async fn fetch_update_url(url: &str) -> Res<reqwest::Response> {
+    match update_client(true)?.get(url).send().await {
+        Ok(r) => Ok(r),
+        Err(_) => update_client(false)?.get(url).send().await.map_err(err),
+    }
+}
+
+fn eval_manifest_update(manifest: &Value, cur_ver: &str, cur_sem: (u64, u64, u64)) -> Option<Value> {
+    let version = manifest.get("version").and_then(|v| v.as_str()).unwrap_or("");
+    let tag = manifest.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+    let commit = manifest.get("commit").and_then(|v| v.as_str()).unwrap_or("");
+    let download_url = manifest
+        .get("download_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if version.is_empty() && tag.is_empty() {
+        return None;
+    }
+
+    let remote_sem = parse_semver(tag).or_else(|| parse_semver(version));
+    let (has_update, label) = if let Some(sem) = remote_sem {
+        let newer = sem > cur_sem && !download_url.is_empty();
+        let lbl = if tag.starts_with('v') {
+            tag.to_string()
+        } else {
+            format!("v{version}")
+        };
+        (newer, lbl)
+    } else if tag == "latest" {
+        let short = if commit.len() >= 7 { &commit[..7] } else { commit };
+        let newer = BUILD_COMMIT != "unknown"
+            && short.len() >= 7
+            && !short.eq_ignore_ascii_case(BUILD_COMMIT)
+            && !download_url.is_empty();
+        (newer, format!("latest ({short})"))
+    } else {
+        (false, tag.to_string())
     };
+
+    Some(json!({
+        "current_version": cur_ver,
+        "current_commit": BUILD_COMMIT,
+        "has_update": has_update,
+        "latest_version": label,
+        "release_name": manifest.get("release_name").and_then(|v| v.as_str()).unwrap_or(""),
+        "notes": manifest.get("notes").and_then(|v| v.as_str()).unwrap_or(""),
+        "published_at": manifest.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+        "release_url": manifest.get("release_url").and_then(|v| v.as_str()).unwrap_or(""),
+        "download_url": download_url
+    }))
+}
+
+fn xml_tag_value<'a>(block: &'a str, tag: &str) -> &'a str {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let Some(start) = block.find(&open) else {
+        return "";
+    };
+    let rest = &block[start + open.len()..];
+    let Some(gt) = rest.find('>') else {
+        return "";
+    };
+    let inner = &rest[gt + 1..];
+    let Some(end) = inner.find(&close) else {
+        return "";
+    };
+    inner[..end].trim()
+}
+
+fn parse_releases_atom(xml: &str) -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    let tag_prefix = format!("/{GITHUB_REPO}/releases/tag/");
+    let mut rest = xml;
+    while let Some(s) = rest.find("<entry>") {
+        rest = &rest[s + 7..];
+        let Some(e) = rest.find("</entry>") else {
+            break;
+        };
+        let entry = &rest[..e];
+        rest = &rest[e + 8..];
+
+        let Some(tp) = entry.find(&tag_prefix) else {
+            continue;
+        };
+        let after = &entry[tp + tag_prefix.len()..];
+        let Some(q) = after.find('"') else {
+            continue;
+        };
+        let tag = after[..q].trim().to_string();
+        if tag.is_empty() {
+            continue;
+        }
+        let release_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}");
+        let title = xml_tag_value(entry, "title").to_string();
+        let updated = xml_tag_value(entry, "updated").to_string();
+        out.push((tag, title, updated, release_url));
+    }
+    out
+}
+
+fn extract_setup_download_url(html: &str, tag: &str) -> Option<String> {
+    let prefix = format!("/{GITHUB_REPO}/releases/download/{tag}/");
+    let mut rest = html;
+    while let Some(idx) = rest.find(&prefix) {
+        let after = &rest[idx..];
+        let end = after.find('"').unwrap_or(after.len());
+        let path = &after[..end];
+        if path.ends_with("-setup.exe") {
+            return Some(format!("https://github.com{path}"));
+        }
+        rest = &after[end..];
+    }
+    None
+}
+
+async fn check_update_from_manifest(cur_ver: &str, cur_sem: (u64, u64, u64)) -> Option<Value> {
+    let url = format!("https://github.com/{GITHUB_REPO}/releases/download/latest/latest.json");
+    let resp = fetch_update_url(&url).await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let clean = text.trim_start_matches('\u{feff}');
+    let manifest: Value = serde_json::from_str(clean).ok()?;
+    eval_manifest_update(&manifest, cur_ver, cur_sem)
+}
+
+async fn check_update_from_web(cur_ver: &str, cur_sem: (u64, u64, u64)) -> Res<Value> {
+    let atom_url = format!("https://github.com/{GITHUB_REPO}/releases.atom");
+    let resp = fetch_update_url(&atom_url).await?;
     if !resp.status().is_success() {
         return Err(format!("检查更新失败（HTTP {}）", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(err)?;
-    let releases: Vec<Value> = serde_json::from_slice(&bytes).map_err(err)?;
+    let xml = resp.text().await.map_err(err)?;
+    let entries = parse_releases_atom(&xml);
+
+    let chosen = entries
+        .iter()
+        .find(|(tag, _, _, _)| parse_semver(tag).is_some_and(|sem| sem > cur_sem))
+        .map(|e| (e, true))
+        .or_else(|| {
+            entries
+                .iter()
+                .find(|(tag, _, _, _)| tag == "latest")
+                .map(|e| (e, false))
+        });
+
+    if let Some(((tag, title, updated, release_url), has_update)) = chosen {
+        let assets_url = format!("https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag}");
+        let download_url = match fetch_update_url(&assets_url).await {
+            Ok(r) if r.status().is_success() => r
+                .text()
+                .await
+                .ok()
+                .and_then(|html| extract_setup_download_url(&html, tag))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        Ok(json!({
+            "current_version": cur_ver,
+            "current_commit": BUILD_COMMIT,
+            "has_update": has_update && !download_url.is_empty(),
+            "latest_version": tag,
+            "release_name": title,
+            "notes": "",
+            "published_at": updated,
+            "release_url": release_url,
+            "download_url": download_url
+        }))
+    } else {
+        Ok(json!({
+            "current_version": cur_ver,
+            "current_commit": BUILD_COMMIT,
+            "has_update": false,
+            "latest_version": format!("v{cur_ver}"),
+            "release_name": "",
+            "notes": "",
+            "published_at": "",
+            "release_url": format!("https://github.com/{GITHUB_REPO}/releases"),
+            "download_url": ""
+        }))
+    }
+}
+
+#[tauri::command]
+async fn check_update() -> Res<Value> {
     let cur_ver = env!("CARGO_PKG_VERSION");
     let cur_sem = parse_semver(cur_ver).unwrap_or((0, 0, 0));
+
+    if let Some(val) = check_update_from_manifest(cur_ver, cur_sem).await {
+        return Ok(val);
+    }
+
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=5");
+    let resp = match fetch_update_url(&url).await {
+        Ok(r) => r,
+        Err(e) => return check_update_from_web(cur_ver, cur_sem).await.or(Err(e)),
+    };
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        if code == 403 || code == 429 {
+            return check_update_from_web(cur_ver, cur_sem).await;
+        }
+        return check_update_from_web(cur_ver, cur_sem)
+            .await
+            .or_else(|_| Err(format!("检查更新失败（HTTP {code}）")));
+    }
+    let bytes = resp.bytes().await.map_err(err)?;
+    let releases: Vec<Value> = serde_json::from_slice(&bytes).map_err(err)?;
 
     let find_setup = |rel: &Value| -> Option<String> {
         rel.get("assets")?
