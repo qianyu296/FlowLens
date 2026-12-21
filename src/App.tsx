@@ -15,6 +15,7 @@ import React, {
   Suspense,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
@@ -427,6 +428,12 @@ export default function App() {
     [limit, setLimit] = state(Number(localStorage.limit) || 1000),
     [update, setUpdate] = state<UpdateInfo | null>(null),
     [checkingUpdate, setCheckingUpdate] = state(false),
+    [updateProgress, setUpdateProgress] = state<{
+      stage: string;
+      downloaded: number;
+      total: number;
+      percent: number;
+    } | null>(null),
     [closeToTray, setCloseToTray] = state(localStorage.closeToTray === "true"),
     [aliases, setAliases] = state<Record<string, string>>(() => {
       try {
@@ -964,11 +971,32 @@ export default function App() {
     task(async () => {
       if (
         !(await confirmAction(
-          "将下载新版安装包，自动恢复系统代理并退出当前 FlowLens，随后启动安装程序。是否继续？",
+          "将下载新版安装包，自动恢复本机代理后直接原地覆盖更新并自动重启。原有的历史记录、调试证书与所有配置都会保留，无需卸载。是否继续？",
         ))
       )
         return;
-      await invoke("install_update", { url: update.download_url });
+      setUpdateProgress({
+        stage: "connecting",
+        downloaded: 0,
+        total: 0,
+        percent: 0,
+      });
+      const unlisten = await listen<{
+        stage: string;
+        downloaded: number;
+        total: number;
+        percent: number;
+      }>("update-progress", (ev) => {
+        setUpdateProgress(ev.payload);
+      });
+      try {
+        await invoke("install_update", { url: update.download_url });
+      } catch (e) {
+        setUpdateProgress(null);
+        throw e;
+      } finally {
+        unlisten();
+      }
     });
   }
   function toggleCloseToTray(next: boolean) {
@@ -2283,6 +2311,41 @@ export default function App() {
                   )}
                 </div>
               </div>
+              {updateProgress && (
+                <div className={skin.progressWrap}>
+                  <div className="between">
+                    <small>
+                      {updateProgress.stage === "connecting"
+                        ? "正在连接 GitHub 下载服务器…"
+                        : updateProgress.stage === "installing"
+                          ? "下载完成，正在原地覆盖更新并自动重启（保留全部数据）…"
+                          : `正在下载更新… ${bytes(updateProgress.downloaded)}${
+                              updateProgress.total > 0
+                                ? ` / ${bytes(updateProgress.total)}`
+                                : ""
+                            }`}
+                    </small>
+                    <b>
+                      {updateProgress.total > 0 ||
+                      updateProgress.stage === "installing"
+                        ? `${updateProgress.percent}%`
+                        : "…"}
+                    </b>
+                  </div>
+                  <div className={skin.progressTrack}>
+                    <div
+                      className={skin.progressFill}
+                      style={{
+                        width: `${
+                          updateProgress.stage === "connecting"
+                            ? 5
+                            : updateProgress.percent
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
               <div className="action">
                 <button className="primary" disabled={busy} onClick={configure}>
                   应用并保存

@@ -413,12 +413,20 @@ async fn open_release(url: String) -> Res<()> {
 
 #[tauri::command]
 async fn install_update(handle: AppHandle, url: String) -> Res<()> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+    use tauri::Emitter;
+
     let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
     if !url.starts_with(&prefix) || !url.ends_with(".exe") {
         return Err("无效的安装包下载地址".into());
     }
+    let _ = handle.emit(
+        "update-progress",
+        json!({ "stage": "connecting", "downloaded": 0u64, "total": 0u64, "percent": 0u8 }),
+    );
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(300))
         .user_agent(format!("FlowLens/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(err)?;
@@ -426,12 +434,64 @@ async fn install_update(handle: AppHandle, url: String) -> Res<()> {
     if !resp.status().is_success() {
         return Err(format!("下载安装包失败（HTTP {}）", resp.status().as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(err)?;
+    let total = resp.content_length().unwrap_or(0);
     let installer = std::env::temp_dir().join("FlowLens-Update-setup.exe");
-    fs::write(&installer, &bytes).map_err(err)?;
-    // Restore proxy and release sockets before launching installer & exiting.
+    let mut file = fs::File::create(&installer).map_err(err)?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(err)?;
+        file.write_all(&bytes).map_err(err)?;
+        downloaded += bytes.len() as u64;
+        if last_emit.elapsed().as_millis() >= 100 || (total > 0 && downloaded >= total) {
+            let percent = if total > 0 {
+                ((downloaded.saturating_mul(100)) / total).min(100) as u8
+            } else {
+                0
+            };
+            let _ = handle.emit(
+                "update-progress",
+                json!({
+                    "stage": "downloading",
+                    "downloaded": downloaded,
+                    "total": total,
+                    "percent": percent
+                }),
+            );
+            last_emit = std::time::Instant::now();
+        }
+    }
+    file.flush().map_err(err)?;
+    drop(file);
+
+    let _ = handle.emit(
+        "update-progress",
+        json!({
+            "stage": "installing",
+            "downloaded": downloaded,
+            "total": if total > 0 { total } else { downloaded },
+            "percent": 100u8
+        }),
+    );
+
+    // Restore proxy and release sockets before launching in-place silent upgrade & exiting.
     cleanup(&handle);
-    std::process::Command::new(&installer)
+
+    let current_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_default();
+    let installer_str = installer.to_string_lossy().to_string();
+    // Run NSIS silently (/S) to overwrite in-place while preserving %LOCALAPPDATA%\dev.flowlens.desktop,
+    // then relaunch FlowLens automatically.
+    let script = format!(
+        "ping 127.0.0.1 -n 2 >nul && \"{installer_str}\" /S && (if exist \"%LOCALAPPDATA%\\FlowLens\\flowlens.exe\" (start \"\" \"%LOCALAPPDATA%\\FlowLens\\flowlens.exe\") else (start \"\" \"{current_exe}\"))"
+    );
+    std::process::Command::new("cmd")
+        .args(["/C", &script])
+        .creation_flags(0x08000000)
         .spawn()
         .map_err(err)?;
     handle.exit(0);
