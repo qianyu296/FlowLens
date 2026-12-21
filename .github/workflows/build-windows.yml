@@ -6,17 +6,55 @@ on:
       - main
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-windows:
+  test-rust:
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Exclude build dirs from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "$PWD\src-tauri\target" -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --release
+
+  build-windows:
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Exclude build dirs from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "$PWD\src-tauri\target" -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -38,9 +76,6 @@ jobs:
       - name: Run frontend tests
         run: npm test
 
-      - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --release
-
       - name: Build and stage flowlens-cli binary
         shell: pwsh
         run: |
@@ -50,22 +85,6 @@ jobs:
 
       - name: Build NSIS Windows installer
         run: npm run tauri -- build --bundles nsis
-
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: FlowLens-Windows-x64-Setup
-          path: src-tauri/target/release/bundle/nsis/*-setup.exe
-          if-no-files-found: error
-
-      - name: Upload portable exe artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: FlowLens-Windows-x64-Portable
-          path: |
-            src-tauri/target/release/flowlens.exe
-            src-tauri/target/release/flowlens-cli.exe
-          if-no-files-found: error
 
       - name: Publish to GitHub Release
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
