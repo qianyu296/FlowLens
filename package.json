@@ -1,0 +1,31 @@
+{
+  "name": "flowlens",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2",
+    "@tanstack/react-virtual": "^3",
+    "react": "^19",
+    "react-dom": "^19",
+    "lucide-react": "^0.554.0",
+    "@uiw/react-codemirror": "^4",
+    "@codemirror/lang-json": "^6"
+  },
+  "devDependencies": {
+    "typescript": "~5.9",
+    "vite": "^7",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@tauri-apps/cli": "^2",
+    "prettier": "^3",
+    "@types/node": "^24"
+  }
+}

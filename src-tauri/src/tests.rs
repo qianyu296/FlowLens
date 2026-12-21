@@ -1,0 +1,142 @@
+use super::*;
+#[tokio::test]
+async fn capture_roundtrip() {
+    let db = store::Store::new(":memory:").unwrap();
+    let srv = proxy::listen(
+        "127.0.0.1:0".parse().unwrap(),
+        "本机".into(),
+        None,
+        db.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(proxy::listen(srv.addr, "冲突".into(), None, db.clone())
+        .await
+        .is_err());
+    let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/sample?q=1", up.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..2 {
+            let (mut s, _) = up.accept().await.unwrap();
+            let mut b = [0; 2048];
+            s.read(&mut b).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 700000\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            s.write_all(&vec![65; 700000]).await.unwrap();
+        }
+    });
+    let c = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", srv.addr)).unwrap())
+        .build()
+        .unwrap();
+    for paused in [false, true] {
+        db.pause(paused);
+        assert_eq!(
+            c.get(&url)
+                .send()
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .len(),
+            700000
+        );
+    }
+    let rows = db.list(0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].url, url);
+    assert!(db.detail(rows[0].id).unwrap().response.truncated);
+}
+
+#[test]
+fn sessions_and_rule() {
+    let db = store::Store::new(":memory:").unwrap();
+    *db.rule.write().unwrap() = store::Rule {
+        domain: "dev.test".into(),
+        path: "/order".into(),
+        field: "ok".into(),
+        equals: "false".into(),
+        message: "msg".into(),
+    };
+    let mut r = store::Record::default();
+    r.row.url = "http://dev.test/order".into();
+    r.row.status = 200;
+    r.response.text = r#"{"ok":false,"msg":"库存不足"}"#.into();
+    let id = db.push(r).unwrap();
+    assert_eq!(db.detail(id).unwrap().row.business, "库存不足");
+    db.sessions("star", id, "true").unwrap();
+    let saved = db.sessions("save", 0, "快照").unwrap();
+    db.sessions("clear", 0, "").unwrap();
+    assert!(db.list(0).unwrap().is_empty());
+    db.sessions("load", saved[0].0, "").unwrap();
+    assert!(db.list(0).unwrap()[0].star);
+    assert_eq!(db.search("库存".into(), 0, i64::MAX).unwrap().len(), 1);
+}
+#[test]
+fn local_ca() {
+    let dir = std::env::temp_dir().join(format!("flowlens-test-{}", store::now()));
+    std::fs::create_dir(&dir).unwrap();
+    let ca = tls::Ca::load(&dir).unwrap();
+    let ca2 = tls::Ca::load(&dir).unwrap();
+    assert_eq!(ca.der, ca2.der);
+    ca2.acceptor("localhost").unwrap();
+    std::fs::remove_file(dir.join("debug-ca.dpapi")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+#[test]
+
+fn mumu_info_and_ownership() {
+    let v=devices::parse(r#"{"1":{"index":"1","name":"MuMu 1","is_android_started":true,"adb_port":16416},"0":{"index":"0","name":"MuMu","is_android_started":false}}"#).unwrap();
+    assert_eq!(v.len(), 2);
+    assert_eq!(v[1].port, 16416);
+    assert_eq!(v[0].port, 0);
+    assert!(!devices::owns("127.0.0.1:8000", 8866));
+    assert!(devices::owns("127.0.0.1:8866", 8866));
+}
+
+#[tokio::test]
+async fn independent_sources() {
+    let db = store::Store::new(":memory:").unwrap();
+    let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/same", origin.local_addr().unwrap());
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..2 {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let mut b = [0; 2048];
+            let _ = s.read(&mut b).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                .await
+                .unwrap();
+        }
+    });
+    let visit = |name: &str| {
+        let label = name.to_owned();
+        let db = db.clone();
+        let url = url.clone();
+        async move {
+            let srv = proxy::listen("127.0.0.1:0".parse().unwrap(), label, None, db)
+                .await
+                .unwrap();
+            let c = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://{}", srv.addr)).unwrap())
+                .build()
+                .unwrap();
+            assert_eq!(
+                c.get(url).send().await.unwrap().text().await.unwrap(),
+                "hello"
+            );
+        }
+    };
+    tokio::join!(visit("MuMu 1"), visit("MuMu 2"));
+    let rows = db.list(0).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].source, rows[1].source);
+    assert_eq!(
+        db.search("hello".into(), rows[0].id, rows[1].id).unwrap(),
+        vec![rows[1].id]
+    );
+}

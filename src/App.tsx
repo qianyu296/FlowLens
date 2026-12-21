@@ -1,0 +1,1860 @@
+import { confirm as askNative } from "@tauri-apps/plugin-dialog";
+const confirmAction = (text: string) =>
+  askNative(text, {
+    title: "流镜 · 请确认",
+    kind: "warning",
+    okLabel: "继续",
+    cancelLabel: "取消",
+  });
+import React, {
+  useEffect as effect,
+  useMemo as memo,
+  useState as state,
+  useRef as ref,
+  lazy,
+  Suspense,
+} from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  Activity,
+  Send,
+  Workflow,
+  History,
+  Rows2,
+  Columns2,
+  Sun,
+  Moon,
+  Settings,
+  Layers,
+  Monitor,
+  Smartphone,
+  Globe,
+  Plus,
+  Pause,
+  Play,
+  Trash2,
+  Download,
+  Search,
+  SlidersHorizontal,
+  Braces,
+  CircleAlert,
+  Clock3,
+  Star,
+  ArrowUpDown,
+  ArrowDown,
+  ArrowUpRight,
+  ArrowDownLeft,
+  Copy,
+  Maximize2,
+  X,
+  Wifi,
+  ShieldCheck,
+  ChevronRight,
+  Radio,
+  HardDriveDownload,
+  PanelBottomClose,
+  FileJson,
+  Save,
+  FolderOpen,
+  Square,
+  Network,
+  Eye,
+  EyeOff,
+} from "lucide-react";
+import {
+  type Entry,
+  type Pair,
+  type View,
+  type Row,
+  view,
+  blank,
+  masked,
+  curl,
+  pretty,
+  matches,
+  failed,
+  modes,
+  fromHar,
+  harEntry,
+} from "./traffic";
+import skin from "./App.module.css";
+import logo from "../logo.svg";
+
+const Editor = lazy(() => import("./Editor"));
+type Runtime = {
+  active: Record<string, { name: string; addr: string; system: boolean }>;
+  pending: string[];
+  paused: boolean;
+  ip: string;
+  warning: string;
+  domains: string[];
+};
+type Instance = { index: number; name: string; port: number; android: string };
+type Rule = {
+  domain: string;
+  path: string;
+  field: string;
+  equals: string;
+  message: string;
+};
+type Saved = [number, string, number];
+const fallbackRule: Rule = {
+  domain: "",
+  path: "/",
+  field: "success",
+  equals: "false",
+  message: "message",
+};
+const session = (op = "list", id = 0, name = "") =>
+  invoke<Saved[]>("sessions", { op, id, name });
+const getDetail = (id: number) => invoke<Entry>("detail", { id });
+const icon = (name: string) =>
+  name === "本机" ? (
+    <Monitor />
+  ) : name.startsWith("MuMu") ? (
+    <Layers />
+  ) : name === "重放" ? (
+    <Send />
+  ) : name === "HAR" ? (
+    <FileJson />
+  ) : (
+    <Smartphone />
+  );
+const ms = (n: number) =>
+  n >= 1000 ? (n / 1000).toFixed(2) + " s" : n + " ms";
+const bytes = (n: number) =>
+  n >= 1048576
+    ? (n / 1048576).toFixed(1) + " MB"
+    : n >= 1024
+      ? (n / 1024).toFixed(1) + " KB"
+      : n + " B";
+function Btn({
+  label,
+  act,
+  children,
+  cls = "icon",
+  disabled = false,
+}: {
+  label: string;
+  act: () => void;
+  children: React.ReactNode;
+  cls?: string;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      title={label}
+      aria-label={label}
+      className={cls}
+      disabled={disabled}
+      onClick={act}
+    >
+      {children}
+    </button>
+  );
+}
+function Code({ s }: { s: string }) {
+  if (!s) return <div className="empty">无正文</div>;
+  if (s.length > 25000)
+    return (
+      <div className="code">
+        <pre className={skin.pre}>{s}</pre>
+      </div>
+    );
+  return (
+    <div className="code">
+      {s.split("\n").map((line, i) => (
+        <div className="line" key={i}>
+          <span className="ln">{i + 1}</span>
+          <span>
+            {line
+              .split(
+                /("(?:[^"\\]|\\.)*"\s*:?|\b(?:true|false|null|-?\d+(?:\.\d+)?)\b)/g,
+              )
+              .map((k, j) => (
+                <span
+                  key={j}
+                  className={
+                    j % 2
+                      ? k.endsWith(":")
+                        ? "key"
+                        : k.startsWith('"')
+                          ? "str"
+                          : isNaN(+k)
+                            ? "bool"
+                            : "val"
+                      : ""
+                  }
+                >
+                  {k}
+                </span>
+              ))}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+function Block({
+  r,
+  res = false,
+  copy,
+  expand,
+}: {
+  r: Entry;
+  res?: boolean;
+  copy: (s: string) => void;
+  expand: (s: string) => void;
+}) {
+  const [idx, tab] = state(0),
+    p = res ? r.response : r.request,
+    title = res ? "响应" : "请求",
+    row = r.row;
+  const fields =
+    idx === 1
+      ? p.headers
+      : idx === 2
+        ? res
+          ? [
+              ["总耗时", ms(row.ms)],
+              ["正文大小", bytes(p.bytes)],
+              ["协议", row.protocol],
+            ]
+          : [...new URL(row.url).searchParams]
+        : null;
+  const text = fields
+    ? fields.map(([k, v]) => k + ": " + v).join("\n")
+    : idx === 0
+      ? pretty(p.text)
+      : [
+          res ? row.protocol + " " + row.status : row.method + " " + row.url,
+          ...p.headers.map(([k, v]) => k + ": " + v),
+          "",
+          p.text,
+        ].join("\n");
+  return (
+    <div className="block">
+      <div className={"title " + (res ? "" : "req")}>
+        {res ? <ArrowDownLeft /> : <ArrowUpRight />}
+        <h3>{title}</h3>
+        {res && (
+          <span
+            className={
+              "http " + (row.status >= 400 || !row.status ? "DELETE" : "GET")
+            }
+          >
+            {row.status || "错误"}
+          </span>
+        )}
+        <span className="grow" />
+        <small>{bytes(p.bytes)}</small>
+        <Btn label={"复制" + title} act={() => copy(text)}>
+          <Copy />
+        </Btn>
+        <Btn label={"放大" + title} act={() => expand(text)}>
+          <Maximize2 />
+        </Btn>
+      </div>
+      {res && row.business && (
+        <div className="alert warning">
+          <CircleAlert />
+          业务失败 · {row.business}
+        </div>
+      )}
+      {p.truncated && <div className="alert">正文已截断或非文本，仅供预览</div>}
+      <div className="tabs">
+        {[title + "体", title + "头", res ? "耗时" : "查询参数", "文本"].map(
+          (label, i) => (
+            <button
+              key={i}
+              className={idx === i ? "active" : ""}
+              onClick={() => tab(i)}
+            >
+              {label}
+            </button>
+          ),
+        )}
+      </div>
+      {fields ? (
+        fields.length ? (
+          fields.map(([k, v], i) => (
+            <div key={i} className="kv">
+              <small>{k}</small>
+              <code>{v}</code>
+            </div>
+          ))
+        ) : (
+          <div className="empty">暂无数据</div>
+        )
+      ) : (
+        <Code s={text} />
+      )}
+    </div>
+  );
+}
+function Modal({
+  title,
+  close,
+  children,
+  wide,
+  error,
+}: {
+  title: string;
+  close: () => void;
+  children: React.ReactNode;
+  wide?: boolean;
+  error: string;
+}) {
+  const el = ref<HTMLDialogElement>(null);
+  effect(() => {
+    const d = el.current!;
+    d.showModal();
+    return () => d.close();
+  }, []);
+  return (
+    <dialog
+      ref={el}
+      className={"dialog " + (wide ? "wide" : "")}
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+    >
+      <div className="between">
+        <h1>{title}</h1>
+        <Btn label="关闭" act={close}>
+          <X />
+        </Btn>
+      </div>
+      {children}
+      {error && <div className="modalError">{error}</div>}
+    </dialog>
+  );
+}
+export default function App() {
+  const [dark, setDark] = state(localStorage.theme === "dark"),
+    [bottom, setBottom] = state(localStorage.layout === "bottom");
+  const [rt, setRt] = state<Runtime>({
+    active: {},
+    pending: [],
+    paused: false,
+    ip: "",
+    warning: "",
+    domains: [],
+  });
+  const [list, setList] = state<View[]>([]),
+    [chosen, select] = state(0),
+    [detail, setDetail] = state<Entry>(),
+    [reveal, showAll] = state(false);
+  const [source, deviceFilter] = state(""),
+    [host, domain] = state(""),
+    [mode, filter] = state("全部"),
+    [method, setMethod] = state(""),
+    [q, query] = state(""),
+    [hit, setHit] = state(new Set<number>()),
+    [sort, sortBy] = state(false);
+  const [dialog, modal] = state(""),
+    [note, notify] = state(""),
+    [error, setError] = state(""),
+    [busy, wait] = state(false),
+    [big, expand] = state("");
+  const [tab, deviceTab] = state(0),
+    [mus, setMu] = state<Instance[]>([]),
+    [muError, muErr] = state(""),
+    [port, setPort] = state("8866"),
+    [lan, lanIp] = state("");
+  const [draft, draftSet] = state<Entry>(blank),
+    [rawHeaders, headerEdit] = state(""),
+    [saved, setSaved] = state<Saved[]>([]),
+    [name, setName] = state(""),
+    [rule, editRule] = state<Rule>(
+      () => JSON.parse(localStorage.rule || "null") || fallbackRule,
+    ),
+    [domains, editDomains] = state(""),
+    [limit, setLimit] = state(Number(localStorage.limit) || 1000);
+  const [rate, setRate] = state<number[]>([]),
+    box = ref<HTMLDivElement>(null),
+    input = ref<HTMLInputElement>(null),
+    cursor = ref(0),
+    epoch = ref(0),
+    tm = ref(0),
+    live = ref(true);
+  const [height, setHeight] = state(innerHeight);
+  const count = Object.keys(rt.active).length;
+  const alertUser = (msg: string) => {
+    notify(msg);
+    clearTimeout(tm.current);
+    tm.current = window.setTimeout(() => notify(""), 3600);
+  };
+  const open = (s: string) => {
+    setError("");
+    modal(s);
+  };
+  const close = () => {
+    if (!busy) open("");
+  };
+  async function task(f: () => Promise<unknown>) {
+    if (busy) return;
+    wait(true);
+    setError("");
+    try {
+      await f();
+    } catch (e) {
+      if (dialog) setError(String(e));
+      else alertUser(String(e));
+    } finally {
+      wait(false);
+    }
+  }
+  function copy(s: string) {
+    navigator.clipboard
+      .writeText(s)
+      .then(() => alertUser("已复制"))
+      .catch(() => alertUser("未能访问剪贴板"));
+  }
+  function reset() {
+    deviceFilter("");
+    domain("");
+    filter("全部");
+    setMethod("");
+    query("");
+    sortBy(false);
+  }
+  function reload() {
+    epoch.current++;
+    cursor.current = 0;
+    setList([]);
+    select(0);
+    reset();
+  }
+  async function status() {
+    const s = await invoke<Runtime>("state");
+    setRt(s);
+    return s;
+  }
+  effect(() => {
+    const onSize = () => setHeight(innerHeight);
+    window.addEventListener("resize", onSize);
+    const visibility = () => {
+      live.current = !document.hidden;
+    };
+    document.addEventListener("visibilitychange", visibility);
+    let quit = false,
+      timer = 0,
+      last = Date.now(),
+      volume = 0,
+      had = false;
+    async function sync() {
+      let delay = live.current ? 500 : 2500;
+      try {
+        const stamp = epoch.current;
+        const data = await invoke<Row[]>("rows", { after: cursor.current });
+        if (quit) return;
+        if (stamp === epoch.current && data.length) {
+          cursor.current = data.at(-1)!.id;
+          const incoming = data.map(view).reverse();
+          volume += data.reduce((s, r) => s + r.size, 0);
+          setList((old) => incoming.concat(old).slice(0, 100000));
+          if (data.length === 1000) delay = 20;
+        }
+        if (Date.now() - last >= 1000 && (volume || had)) {
+          const val = (volume * 1000) / (Date.now() - last);
+          setRate((old) => [...old.slice(-39), val]);
+          had = !!volume;
+          last = Date.now();
+          volume = 0;
+        } else if (!volume && Date.now() - last > 1000) last = Date.now();
+      } catch (e) {
+        alertUser(String(e));
+        delay = 3000;
+      }
+      if (!quit) timer = window.setTimeout(sync, delay);
+    }
+    status()
+      .then((s) => {
+        editDomains(s.domains.join("\n"));
+        return invoke("configure", { rule, domains: s.domains });
+      })
+      .catch((e) => alertUser(String(e)));
+    sync();
+    return () => {
+      quit = true;
+      clearTimeout(timer);
+      window.removeEventListener("resize", onSize);
+      document.removeEventListener("visibilitychange", visibility);
+    };
+  }, []);
+  effect(() => {
+    document.body.classList.toggle("dark", dark);
+    localStorage.theme = dark ? "dark" : "light";
+  }, [dark]);
+  effect(() => {
+    document.body.classList.toggle("bottom", bottom);
+    localStorage.layout = bottom ? "bottom" : "side";
+  }, [bottom]);
+  const text = q.trim().toLowerCase();
+  const latest = ref(list);
+  latest.current = list;
+  effect(() => {
+    let cancelled = false,
+      timer = 0,
+      after = 0;
+    setHit(new Set());
+    if (!text) return;
+    async function scanBody() {
+      try {
+        const data = latest.current;
+        const first = data.at(-1)?.id || 1;
+        after = Math.max(after, first - 1);
+        const end = data[0]?.id || 0;
+        const found: number[] = [];
+        while (!cancelled && after < end) {
+          const through = Math.min(end, after + 400);
+          const ids = await invoke<number[]>("search", {
+            q: text,
+            after,
+            through,
+          });
+          found.push(...ids);
+          after = through;
+        }
+        if (!cancelled && found.length)
+          setHit(
+            (old) => new Set([...old, ...found].filter((n) => n >= first)),
+          );
+      } catch (e) {
+        alertUser(String(e));
+      }
+      if (!cancelled) timer = window.setTimeout(scanBody, 650);
+    }
+    timer = window.setTimeout(scanBody, 240);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [text]);
+  const { sources, hosts } = memo(() => {
+    const sources = new Map<string, number>(),
+      hosts = new Map<string, number>();
+    Object.values(rt.active).forEach((a) => sources.set(a.name, 0));
+    for (const r of list) {
+      sources.set(r.source, (sources.get(r.source) || 0) + 1);
+      if (!source || r.source === source)
+        hosts.set(r.host, (hosts.get(r.host) || 0) + 1);
+    }
+    return { sources, hosts };
+  }, [list, source, rt.active]);
+  const visible = memo(() => {
+    const result = list.filter((r) =>
+      matches(r, source, host, mode, limit, method, text, hit),
+    );
+    return sort ? result.sort((a, b) => b.ms - a.ms) : result;
+  }, [list, source, host, mode, limit, method, text, sort, hit]);
+  const current = memo(
+    () => visible.find((r) => r.id === chosen) || visible[0],
+    [visible, chosen],
+  );
+  const rowH = bottom ? 40 : height <= 820 ? 49 : 54;
+  const virtual = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => box.current,
+    estimateSize: () => rowH,
+    overscan: 8,
+  });
+  effect(() => {
+    virtual.measure();
+  }, [rowH]);
+  effect(() => {
+    if (box.current) box.current.scrollTop = 0;
+  }, [host, source, q, mode, method, sort]);
+  effect(() => {
+    let done = false;
+    showAll(false);
+    setDetail(undefined);
+    if (current)
+      getDetail(current.id)
+        .then((d) => {
+          if (!done) setDetail(d);
+        })
+        .catch((e) => {
+          if (!done) alertUser(String(e));
+        });
+    return () => {
+      done = true;
+    };
+  }, [current?.id]);
+  effect(() => {
+    function keys(e: KeyboardEvent) {
+      if (dialog) return;
+      if (e.ctrlKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        input.current?.focus();
+      }
+      if (
+        !["ArrowDown", "ArrowUp"].includes(e.key) ||
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement
+      )
+        return;
+      const i =
+        visible.findIndex((r) => r.id === current?.id) +
+        (e.key === "ArrowUp" ? -1 : 1);
+      if (visible[i]) {
+        e.preventDefault();
+        select(visible[i].id);
+        virtual.scrollToIndex(i);
+      }
+    }
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  }, [visible, current, dialog]);
+  const show = memo(() => {
+    if (!detail || detail.row.id !== current?.id) return;
+    return reveal ? detail : masked(detail);
+  }, [detail, reveal, current?.id]);
+  function star(r: Row) {
+    task(async () => {
+      await session("star", r.id, String(!r.star));
+      setList((a) =>
+        a.map((v) => (v.id === r.id ? { ...v, star: !r.star } : v)),
+      );
+    });
+  }
+  function scan() {
+    muErr("正在读取 MuMu 实例…");
+    invoke<Instance[]>("mumu")
+      .then((v) => {
+        setMu(v);
+        muErr(v.length ? "" : "未找到模拟器实例");
+      })
+      .catch((e) => muErr(String(e)));
+  }
+  function connect(i = 0) {
+    deviceTab(i);
+    open("接入设备");
+    if (i === 1) scan();
+  }
+  function manage(key: string, system = false, op = "start") {
+    task(async () => {
+      if (
+        op === "start" &&
+        !key.startsWith("mu") &&
+        (!Number.isInteger(+port) || +port < 1 || +port > 65535)
+      )
+        throw Error("端口应为 1 至 65535");
+      if (
+        system &&
+        !(await confirmAction(
+          "将暂时替换 Windows 当前用户的系统代理。已有网络代理可能中断，请确认后继续。停止或退出时将尝试恢复。",
+        ))
+      )
+        return;
+      if (
+        op === "start" &&
+        key.startsWith("mu") &&
+        !(await confirmAction(
+          "将为选中的测试模拟器配置代理。停止后将尝试恢复原设置，是否继续？",
+        ))
+      )
+        return;
+      await invoke("device", {
+        key,
+        system,
+        op,
+        port: op === "start" && !key.startsWith("mu") ? +port : 0,
+        ip: lan,
+      });
+      const s = await status();
+      if (op === "start") {
+        reset();
+        deviceFilter(s.active[key].name);
+        open("");
+        alertUser(s.active[key].name + " 已启动 · " + s.active[key].addr);
+      } else {
+        deviceFilter("");
+        domain("");
+        if (op === "restore") open("");
+      }
+    });
+  }
+  function replay(r?: Entry) {
+    const next = r ? structuredClone(r) : blank();
+    next.response = blank().response;
+    draftSet(next);
+    headerEdit(next.request.headers.map(([k, v]) => k + ": " + v).join("\n"));
+    open("请求重放");
+  }
+  function send() {
+    task(async () => {
+      let u = new URL(draft.row.url);
+      if (!["http:", "https:"].includes(u.protocol))
+        throw Error("请输入有效的 HTTP 地址");
+      const headers: Pair[] = rawHeaders
+        .split("\n")
+        .filter((s) => s.trim())
+        .map((s) => {
+          const n = s.indexOf(":");
+          if (n < 1) throw Error("每行填写一个请求头，用冒号分隔");
+          return [s.slice(0, n).trim(), s.slice(n + 1).trim()];
+        });
+      if (
+        !(await confirmAction(
+          "即将发送真实的 " +
+            draft.row.method +
+            " 请求到 " +
+            u.host +
+            "。请确认目标、请求头和正文，避免重复下单或扣款。",
+        ))
+      )
+        return;
+      const id = await invoke<number>("replay", {
+        record: { ...draft, request: { ...draft.request, headers } },
+      });
+      reset();
+      select(id);
+      open("");
+      alertUser("已发送，结果见重放记录");
+    });
+  }
+  function history() {
+    task(async () => {
+      setSaved(await session());
+      setName("调试记录 " + new Date().toLocaleString());
+      open("历史记录");
+    });
+  }
+  function edit(k: string, v: string) {
+    editRule({ ...rule, [k]: v });
+  }
+  function configure() {
+    task(async () => {
+      if (!Number.isInteger(limit) || limit < 1)
+        throw Error("慢请求阈值需要为正整数");
+      const picked =
+        dialog === "规则"
+          ? rule
+          : JSON.parse(localStorage.rule || "null") || fallbackRule;
+      const names =
+        dialog === "设置"
+          ? domains
+              .trim()
+              .toLowerCase()
+              .split(/[\s,，]+/)
+              .filter(Boolean)
+          : rt.domains;
+      await invoke("configure", { rule: picked, domains: names });
+      localStorage.rule = JSON.stringify(picked);
+      localStorage.limit = String(limit);
+      await status();
+      open("");
+      alertUser("设置已应用到新请求");
+    });
+  }
+  const [prepared, prepare] = state<ReturnType<typeof harEntry>[]>([]);
+  const [preview, page] = state(0);
+  effect(() => {
+    if (dialog !== "预览脱敏 HAR") {
+      prepare([]);
+      page(0);
+    }
+  }, [dialog]);
+  function exportHar() {
+    task(async () => {
+      if (!visible.length) throw Error("没有可导出的记录");
+      const entries = [];
+      let total = 0;
+      for (let i = 0; i < visible.length; i += 12) {
+        for (const r of await Promise.all(
+          visible.slice(i, i + 12).map((v) => getDetail(v.id)),
+        )) {
+          const item = harEntry(r);
+          total += new TextEncoder().encode(JSON.stringify(item)).length;
+          if (total > 30 * 1024 * 1024) throw Error("数据超过 30 MB，请先筛选");
+          entries.push(item);
+        }
+      }
+      prepare(entries);
+      open("预览脱敏 HAR");
+    });
+  }
+  function saveHar() {
+    task(async () => {
+      if (
+        await invoke("save_file", {
+          cert: false,
+          text: JSON.stringify({
+            log: {
+              version: "1.2",
+              creator: { name: "FlowLens", version: "0.1.0" },
+              entries: prepared,
+            },
+          }),
+        })
+      ) {
+        open("");
+        alertUser("HAR 已保存");
+      }
+    });
+  }
+  function importHar() {
+    task(async () => {
+      const entries = fromHar(JSON.parse(await invoke<string>("load_har")));
+      for (let n = 0; n < entries.length; n += 30)
+        await invoke("import_rows", { records: entries.slice(n, n + 30) });
+      reset();
+      if (
+        entries.length &&
+        entries.every((r) => r.row.source === entries[0].row.source)
+      )
+        deviceFilter(entries[0].row.source);
+      open("");
+      alertUser("已导入 " + entries.length + " 条");
+    });
+  }
+  const sideButton = (key: string, num: number, isDomain = false) => (
+    <button
+      key={key}
+      className={
+        "side " +
+        (isDomain ? "host " : "") +
+        ((isDomain ? host : source) === key ? "active" : "")
+      }
+      title={key || (isDomain ? "全部域名" : "全部设备")}
+      onClick={() => {
+        if (isDomain) domain(key);
+        else {
+          deviceFilter(key);
+          domain("");
+        }
+      }}
+    >
+      {!key ? <Layers /> : isDomain ? <Globe /> : icon(key)}
+      <span className="grow">
+        {key || (isDomain ? "全部域名" : "全部设备")}
+      </span>
+      {!isDomain && Object.values(rt.active).some((a) => a.name === key) && (
+        <i className="online" />
+      )}
+      <small>{num}</small>
+    </button>
+  );
+  const link = (
+    n: number,
+    ico: React.ReactNode,
+    title: string,
+    hint: string,
+  ) => (
+    <button key={n} className={skin.sourceCard} onClick={() => connect(n)}>
+      <span>{ico}</span>
+      <span>
+        <b>{title}</b>
+        <small>{hint}</small>
+      </span>
+      <ChevronRight />
+    </button>
+  );
+  const activeKey = ["local", "", "lan"][tab];
+  const stop = (key: string) => (
+    <button
+      className="border bad"
+      disabled={busy}
+      onClick={() => manage(key, false, "stop")}
+    >
+      <Square />
+      停止并恢复
+    </button>
+  );
+  const statusLabel = count
+    ? rt.paused
+      ? "暂停记录"
+      : "正在监听"
+    : "尚未接入";
+  const saveCert = () =>
+    task(async () => {
+      if (await invoke("save_file", { cert: true, text: "" }))
+        setError("已导出公钥证书，请仅在授权的测试环境中信任。");
+    });
+
+  return (
+    <>
+      <header>
+        <div className="brand">
+          <img src={logo} alt="" />
+          FlowLens <small>流镜</small>
+        </div>
+        <nav>
+          <button className="active" onClick={reset}>
+            <Activity />
+            实时抓包
+          </button>
+          <button onClick={() => replay()}>
+            <Send />
+            请求重放
+          </button>
+          <button
+            onClick={() => {
+              editRule(JSON.parse(localStorage.rule || "null") || fallbackRule);
+              open("规则");
+            }}
+          >
+            <Workflow />
+            规则
+          </button>
+          <button onClick={history}>
+            <History />
+            历史记录
+          </button>
+        </nav>
+        <div className="grow" />
+        <Btn cls="border" label="切换布局" act={() => setBottom(!bottom)}>
+          {bottom ? <Columns2 /> : <Rows2 />}
+          {bottom ? "左右布局" : "上下布局"}
+        </Btn>
+        <Btn label={dark ? "浅色模式" : "深色模式"} act={() => setDark(!dark)}>
+          {dark ? <Sun /> : <Moon />}
+        </Btn>
+        <Btn
+          label="设置"
+          act={() => {
+            editDomains(rt.domains.join("\n"));
+            open("设置");
+          }}
+        >
+          <Settings />
+        </Btn>
+        <div className="sep" />
+        <Btn label="隐藏到系统托盘" act={() => task(() => invoke("hide"))}>
+          <PanelBottomClose />
+        </Btn>
+      </header>
+      <main>
+        <aside>
+          <div className="cap between">
+            抓包设备
+            <button className="border adddev" onClick={() => connect()}>
+              <Plus />
+              接入
+            </button>
+          </div>
+          {sideButton("", list.length)}
+          {[...sources.entries()].map(([s, n]) => sideButton(s, n))}
+          {!sources.size && (
+            <>
+              <button className="side" onClick={() => connect()}>
+                <Monitor />
+                本机 Windows
+              </button>
+              <button className="side" onClick={() => connect(1)}>
+                <Layers />
+                MuMu 模拟器
+              </button>
+              <button className="side" onClick={() => connect(2)}>
+                <Smartphone />
+                手机与 POS
+              </button>
+            </>
+          )}
+          <hr />
+          <div className="cap between">域名</div>
+          {sideButton(
+            "",
+            source ? sources.get(source) || 0 : list.length,
+            true,
+          )}
+          {[...hosts.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 150)
+            .map(([s, n]) => sideButton(s, n, true))}
+          {hosts.size > 150 && (
+            <div className={skin.metric}>
+              仅显示前 150 项，可用搜索框定位更多域名
+            </div>
+          )}
+          <div className="grow" />
+          <div id="stats">
+            <div className="between small">
+              响应速率
+              <Activity />
+            </div>
+            <div className="rate">
+              {bytes(rate.at(-1) || 0)}
+              <small> / 秒</small>
+            </div>
+            <svg
+              className="chart"
+              viewBox="0 0 200 50"
+              preserveAspectRatio="none"
+            >
+              <polyline
+                points={Array.from(
+                  { length: 40 },
+                  (_, i) =>
+                    i * 5.1 +
+                    "," +
+                    (48 -
+                      (44 * (rate[i + rate.length - 40] || 0)) /
+                        Math.max(1, ...rate)),
+                ).join(" ")}
+                fill="none"
+                stroke="var(--accent)"
+                strokeWidth="1.8"
+              />
+            </svg>
+          </div>
+        </aside>
+        <section>
+          <div className="tool">
+            <h1>实时请求</h1>
+            <span className="count">{visible.length}</span>
+            <div className="grow" />
+            <div className="flex">
+              <button
+                disabled={busy}
+                className="primary"
+                onClick={() =>
+                  count
+                    ? task(async () => {
+                        await invoke("pause", { value: !rt.paused });
+                        await status();
+                      })
+                    : connect()
+                }
+              >
+                {count && !rt.paused ? <Pause /> : <Play />}
+                {count ? (rt.paused ? "继续记录" : "暂停记录") : "开始抓包"}
+              </button>
+              {count > 0 && (
+                <Btn
+                  cls="icon border"
+                  label="停止或管理设备"
+                  act={() =>
+                    connect(
+                      source.startsWith("MuMu")
+                        ? 1
+                        : source.startsWith("设备")
+                          ? 2
+                          : 0,
+                    )
+                  }
+                >
+                  <Square />
+                </Btn>
+              )}
+              <Btn
+                label="清空所有设备记录"
+                cls="icon border"
+                disabled={!list.length || busy}
+                act={() =>
+                  task(async () => {
+                    if (
+                      await confirmAction(
+                        "清空所有设备的当前记录？已保存的会话不受影响。",
+                      )
+                    ) {
+                      await session("clear");
+                      reload();
+                    }
+                  })
+                }
+              >
+                <Trash2 />
+              </Btn>
+              <Btn
+                label="导入或导出 HAR"
+                cls="icon border"
+                act={() => open("导入与导出")}
+              >
+                <Download />
+              </Btn>
+            </div>
+          </div>
+          <div className="find">
+            <div className="box grow">
+              <Search />
+              <input
+                ref={input}
+                aria-label="搜索"
+                value={q}
+                onChange={(e) => query(e.target.value)}
+                placeholder="搜索域名、路径、状态码或正文"
+              />
+              {q ? (
+                <Btn label="清空搜索" act={() => query("")}>
+                  <X />
+                </Btn>
+              ) : (
+                <kbd>Ctrl K</kbd>
+              )}
+            </div>
+            <button className="border" onClick={() => open("筛选")}>
+              <SlidersHorizontal />
+              {method || "筛选"}
+            </button>
+          </div>
+          <div className="bar">
+            {modes.map((n, i) => (
+              <button
+                key={n}
+                className={"mode " + (n === mode ? "active" : "")}
+                onClick={() => filter(n)}
+              >
+                {[null, <Braces />, <CircleAlert />, <Clock3 />, <Star />][i]}
+                {n}
+              </button>
+            ))}
+            <span className="grow" />
+            {(source || host || method || q || mode !== "全部") && (
+              <button className="mode" onClick={reset}>
+                重置
+              </button>
+            )}
+          </div>
+          <div className="grid labels">
+            <span />
+            <span>方法</span>
+            <span>路径 / 域名</span>
+            <span>设备</span>
+            <span>状态</span>
+            <button onClick={() => sortBy(!sort)}>
+              耗时{sort ? <ArrowDown /> : <ArrowUpDown />}
+            </button>
+          </div>
+          <div id="rows" ref={box}>
+            {!visible.length ? (
+              <div className={skin.welcome}>
+                <div className={skin.mark}>
+                  {list.length ? <Search /> : <Radio />}
+                </div>
+                <h2>
+                  {list.length
+                    ? "没有匹配的请求"
+                    : count
+                      ? rt.paused
+                        ? "记录已暂停"
+                        : "等待设备发出请求"
+                      : "开始一次网络调试"}
+                </h2>
+                <p>
+                  {list.length
+                    ? "换个关键词，或重置设备和域名筛选。"
+                    : count
+                      ? Object.values(rt.active)
+                          .map((a) => a.name + " · " + a.addr)
+                          .join(" / ")
+                      : "接入本机、MuMu 模拟器或局域网测试设备。也可以导入已有的 HAR 文件。"}
+                </p>
+                {list.length ? (
+                  <button className="border" onClick={reset}>
+                    重置筛选
+                  </button>
+                ) : (
+                  <div className="flex">
+                    <button className="primary" onClick={() => connect()}>
+                      <Plus />
+                      {count ? "管理设备" : "接入设备"}
+                    </button>
+                    <button className="border" onClick={importHar}>
+                      <FolderOpen />
+                      导入 HAR
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                style={{ height: virtual.getTotalSize(), position: "relative" }}
+              >
+                {virtual.getVirtualItems().map((i) => {
+                  const r = visible[i.index];
+                  return (
+                    <div
+                      key={r.id}
+                      className={
+                        "grid item " + (r.id === current?.id ? "selected" : "")
+                      }
+                      style={{
+                        position: "absolute",
+                        top: i.start,
+                        width: "100%",
+                        height: i.size,
+                      }}
+                      onClick={() => select(r.id)}
+                      title={r.method + " " + r.path}
+                    >
+                      <button
+                        className={"icon " + (r.star ? "star" : "")}
+                        title={r.star ? "取消收藏" : "收藏"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          star(r);
+                        }}
+                      >
+                        <Star />
+                      </button>
+                      <span
+                        className={"method " + r.method}
+                        style={
+                          r.method.length > 5
+                            ? { fontSize: 10, paddingInline: 2 }
+                            : undefined
+                        }
+                      >
+                        {r.method}
+                      </span>
+                      <div className="ellipsis">
+                        <span className="path ellipsis">{r.path}</span>
+                        <span className="sub">
+                          {r.method === "CONNECT" ? r.note : r.host}
+                        </span>
+                      </div>
+                      <span className="source flex" title={r.source}>
+                        {icon(r.source)}
+                        <span className="ellipsis">{r.source}</span>
+                      </span>
+                      <b
+                        className={
+                          "num " + (!r.status || r.status >= 400 ? "bad" : "ok")
+                        }
+                      >
+                        {r.status || "失败"}
+                        {r.business && (
+                          <span className="warn" title={r.business}>
+                            <CircleAlert />
+                          </span>
+                        )}
+                      </b>
+                      <div className={"time " + (r.ms >= limit ? "warn" : "")}>
+                        {ms(r.ms)}
+                        <div className="track">
+                          <div
+                            className={r.ms >= limit ? "slow" : ""}
+                            style={{
+                              width:
+                                Math.min(
+                                  100,
+                                  Math.max(5, (100 * r.ms) / limit),
+                                ) + "%",
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+        <article key={current?.id || 0}>
+          {current && show ? (
+            <>
+              <div className="dh">
+                <h2>请求详情</h2>
+                <small>#{current.id}</small>
+                <div className="grow" />
+                <Btn
+                  label={reveal ? "隐藏敏感字段" : "显示原始字段"}
+                  act={() => showAll(!reveal)}
+                >
+                  {reveal ? <EyeOff /> : <Eye />}
+                </Btn>
+                <Btn
+                  cls={"icon " + (current.star ? "star" : "")}
+                  label="收藏请求"
+                  act={() => star(current)}
+                >
+                  <Star />
+                </Btn>
+                {current.method !== "CONNECT" && (
+                  <>
+                    <Btn
+                      label="复制脱敏 cURL（Bash）"
+                      act={() => copy(curl(detail!))}
+                    >
+                      <Copy />
+                    </Btn>
+                    <button
+                      className="border"
+                      disabled={show.request.truncated}
+                      onClick={() => replay(detail)}
+                    >
+                      <Send />
+                      编辑重放
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="url">
+                <span className={"method " + current.method}>
+                  {current.method}
+                </span>
+                <code className="grow">{show.row.url}</code>
+                <Btn label="复制地址" act={() => copy(show.row.url)}>
+                  <Copy />
+                </Btn>
+              </div>
+              <div className="meta">
+                <span className="flex">
+                  {icon(current.source)}
+                  {current.source}
+                </span>
+                <span>{current.protocol}</span>
+                <span className="flex">
+                  <Clock3 />
+                  {ms(current.ms)}
+                </span>
+                <span>{new Date(current.ts).toLocaleTimeString()}</span>
+              </div>
+              {current.note && <div className={skin.end}>{current.note}</div>}
+              {current.method !== "CONNECT" ? (
+                <div className="duo">
+                  {[false, true].map((res) => (
+                    <Block
+                      key={String(res)}
+                      {...{
+                        r: show,
+                        res,
+                        copy,
+                        expand: (s) => {
+                          expand(s);
+                          open("查看内容");
+                        },
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className={skin.hint}>
+                  <h2>
+                    <ShieldCheck />
+                    HTTPS 隧道
+                  </h2>
+                  <p>
+                    如需查看自己测试应用的正文，请先信任本机调试证书，在设置中添加授权域名并重新建立连接。
+                  </p>
+                  <button className="border" onClick={() => open("设置")}>
+                    HTTPS 设置
+                  </button>
+                </div>
+              )}
+            </>
+          ) : current ? (
+            <div className="empty">正在读取正文…</div>
+          ) : (
+            <>
+              <div className={skin.hint}>
+                <h2>
+                  <Network />
+                  设备接入
+                </h2>
+                <p>选择流量来源。每个来源可单独开始和停止。</p>
+              </div>
+              {link(0, <Monitor />, "本机 Windows", "手动代理或临时系统代理")}
+              {link(
+                1,
+                <Layers />,
+                "MuMu 模拟器",
+                "读取运行实例，独立接入每个实例",
+              )}
+              {link(
+                2,
+                <Smartphone />,
+                "手机与 POS",
+                "仅允许指定的局域网设备连接",
+              )}
+              <div className={skin.end}>
+                <b>HTTPS 默认使用加密隧道</b>
+                需要查看正文时，可在设置里导出调试证书，并指定要解析的测试域名。
+                <button className="ok" onClick={() => open("设置")}>
+                  管理 HTTPS <ChevronRight />
+                </button>
+              </div>
+            </>
+          )}
+        </article>
+      </main>
+      <footer>
+        <button className="live" onClick={() => connect()}>
+          <i className="online" />
+          {statusLabel}
+        </button>
+        <span className="sep" />
+        <button onClick={() => connect()}>
+          <Wifi />
+          {count} 个来源
+        </button>
+        <button onClick={() => open("设置")}>
+          <ShieldCheck />
+          {rt.domains.length
+            ? "HTTPS · " + rt.domains.length + " 个域名"
+            : "HTTPS 隧道"}
+        </button>
+        {rt.warning && (
+          <button className="bad" onClick={() => connect()} title={rt.warning}>
+            查看提醒
+          </button>
+        )}
+        <span className="grow" />
+        <span>
+          已显示 {visible.length} / {list.length} 条
+        </span>
+        <span className="sep" />
+        <span>FlowLens 0.1.0</span>
+      </footer>
+      {note && !dialog && <div id="toast">{note}</div>}
+
+      {dialog && (
+        <Modal
+          title={dialog}
+          close={close}
+          error={busy ? "处理中，请稍候…" : error}
+          wide={["查看内容", "请求重放"].includes(dialog)}
+        >
+          {dialog === "接入设备" && (
+            <>
+              {rt.warning && <div className="alert warning">{rt.warning}</div>}
+              {rt.pending.length > 0 && (
+                <button
+                  className="border"
+                  onClick={() => manage("local", false, "restore")}
+                >
+                  重试恢复上次代理
+                </button>
+              )}
+              {Object.entries(rt.active).map(([key, d]) => (
+                <div key={key} className="between emucard">
+                  <span>
+                    <b>{d.name}</b> · {d.addr}
+                    <br />
+                    <small>
+                      {d.system
+                        ? "系统代理已接管"
+                        : key === "local"
+                          ? "手动代理监听中"
+                          : key === "lan"
+                            ? "仅允许指定设备"
+                            : "ADB 反向通道已接入"}
+                    </small>
+                  </span>
+                  {stop(key)}
+                </div>
+              ))}
+              <div className="tabs">
+                {["本机 Windows", "MuMu 模拟器", "手机与 POS"].map((n, i) => (
+                  <button
+                    key={n}
+                    onClick={() => {
+                      deviceTab(i);
+                      setError("");
+                      if (i === 1) scan();
+                    }}
+                    className={i === tab ? "active" : ""}
+                  >
+                    {n}
+                  </button>
+                ))}
+              </div>
+              {tab === 1 ? (
+                <>
+                  <p>
+                    请先启动要调试的 MuMu 实例。接入时会建立独立的 ADB
+                    反向通道，并临时设置该实例的代理。
+                  </p>
+                  {muError && <div className="alert">{muError}</div>}
+                  {mus.map((m) => (
+                    <div className="kv" key={m.index}>
+                      <span>
+                        <b>{m.name}</b>
+                        <br />
+                        <small>
+                          实例 {m.index} · Android {m.android} ·{" "}
+                          {m.port ? "ADB " + m.port : "未启动"}
+                        </small>
+                      </span>
+                      {rt.active["mu" + m.index] ? (
+                        <b className="ok">已接入</b>
+                      ) : (
+                        <button
+                          disabled={!m.port || busy}
+                          className="primary"
+                          onClick={() => manage("mu" + m.index)}
+                        >
+                          接入实例
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  <div className="action">
+                    <button className="border" onClick={scan}>
+                      刷新实例
+                    </button>
+                  </div>
+                </>
+              ) : rt.active[activeKey] ? (
+                <p>需要更换端口时，请先停止这个来源。</p>
+              ) : (
+                <>
+                  {tab === 0 ? (
+                    <p>
+                      手动模式仅监听
+                      127.0.0.1，请在测试客户端填写此地址和端口。系统模式会暂时替换当前用户的
+                      Windows 代理。
+                    </p>
+                  ) : (
+                    <>
+                      <p>
+                        手机或 POS 的 Wi-Fi 手动代理请填写电脑的局域网地址{" "}
+                        <b>{rt.ip || "请检查本机网卡"}</b>{" "}
+                        和下方端口。启用后只接受指定设备的
+                        IP，结束时请在设备上关闭手动代理。
+                      </p>
+                      <label>测试设备 IPv4</label>
+                      <input
+                        value={lan}
+                        placeholder="例如 192.168.1.12"
+                        onChange={(e) => lanIp(e.target.value)}
+                      />
+                    </>
+                  )}
+                  <label>监听端口</label>
+                  <input
+                    type="number"
+                    value={port}
+                    min={1}
+                    max={65535}
+                    onChange={(e) => setPort(e.target.value)}
+                  />
+                  <div className="action">
+                    {!tab && (
+                      <button
+                        className="border"
+                        disabled={busy}
+                        onClick={() => manage("local", true)}
+                      >
+                        启用系统代理
+                      </button>
+                    )}
+                    <button
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => manage(activeKey)}
+                    >
+                      {tab ? "允许此设备" : "启动手动代理"}
+                    </button>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+          {dialog === "设置" && (
+            <>
+              <h3>HTTPS 解析</h3>
+              <p>
+                仅用于你有权调试的应用。先导出公钥证书，在测试设备中安装并信任，再填写精确域名。停止调试后请移除证书。已建立的连接需要重新连接。
+              </p>
+              <button className="border" disabled={busy} onClick={saveCert}>
+                <HardDriveDownload />
+                导出本机调试证书
+              </button>
+              <label>本次允许解析的域名 · 每行一个，留空只转发</label>
+              <textarea
+                rows={4}
+                value={domains}
+                onChange={(e) => editDomains(e.target.value)}
+                placeholder="api.demo.test"
+              />
+              <label>慢请求阈值（毫秒）</label>
+              <input
+                type="number"
+                min={1}
+                value={limit}
+                onChange={(e) => setLimit(+e.target.value)}
+              />
+              <div className="action">
+                <button className="primary" disabled={busy} onClick={configure}>
+                  应用设置
+                </button>
+              </div>
+            </>
+          )}
+          {dialog === "规则" && (
+            <>
+              <p>
+                对新记录的 JSON 响应执行判断，原 HTTP
+                状态保持不变。清空域名即可停用。
+              </p>
+              {(
+                [
+                  ["domain", "域名（不含端口）"],
+                  ["path", "路径前缀"],
+                  ["field", "判断字段，例如 data.success"],
+                  ["equals", "失败时的值"],
+                  ["message", "错误说明字段"],
+                ] as const
+              ).map(([k, label]) => (
+                <label key={k}>
+                  {label}
+                  <input
+                    value={rule[k]}
+                    onChange={(e) => edit(k, e.target.value)}
+                  />
+                </label>
+              ))}
+              <div className="action">
+                <button className="primary" onClick={configure}>
+                  保存规则
+                </button>
+              </div>
+            </>
+          )}
+          {dialog === "筛选" && (
+            <>
+              <label>请求方法</label>
+              <select
+                value={method}
+                onChange={(e) => setMethod(e.target.value)}
+              >
+                {[
+                  "",
+                  ...new Set([
+                    "GET",
+                    "POST",
+                    "PUT",
+                    "DELETE",
+                    "PATCH",
+                    "CONNECT",
+                    ...list.map((r) => r.method),
+                  ]),
+                ].map((m) => (
+                  <option key={m} value={m}>
+                    {m || "所有方法"}
+                  </option>
+                ))}
+              </select>
+              <div className="action">
+                <button onClick={reset}>重置全部筛选</button>
+                <button className="primary" onClick={close}>
+                  完成
+                </button>
+              </div>
+            </>
+          )}
+          {dialog === "查看内容" && (
+            <>
+              <Code s={big} />
+              <div className="action">
+                <button onClick={() => copy(big)}>
+                  <Copy />
+                  复制内容
+                </button>
+              </div>
+            </>
+          )}
+          {dialog === "请求重放" && (
+            <>
+              <div className="flex">
+                <select
+                  value={draft.row.method}
+                  onChange={(e) =>
+                    draftSet({
+                      ...draft,
+                      row: { ...draft.row, method: e.target.value },
+                    })
+                  }
+                >
+                  {[
+                    ...new Set([
+                      "GET",
+                      "POST",
+                      "PUT",
+                      "PATCH",
+                      "DELETE",
+                      "HEAD",
+                      "OPTIONS",
+                      draft.row.method,
+                    ]),
+                  ].map((m) => (
+                    <option key={m}>{m}</option>
+                  ))}
+                </select>
+                <input
+                  aria-label="请求地址"
+                  value={draft.row.url}
+                  placeholder="https://api.demo.test/orders"
+                  onChange={(e) =>
+                    draftSet({
+                      ...draft,
+                      row: { ...draft.row, url: e.target.value },
+                    })
+                  }
+                />
+              </div>
+              <label>请求头 · 包含原始字段，发送前请核对身份信息</label>
+              <textarea
+                rows={4}
+                value={rawHeaders}
+                onChange={(e) => headerEdit(e.target.value)}
+              />
+              <div className="between">
+                <label>请求正文</label>
+                <button
+                  className="border"
+                  onClick={() =>
+                    draftSet({
+                      ...draft,
+                      request: {
+                        ...draft.request,
+                        text: pretty(draft.request.text),
+                      },
+                    })
+                  }
+                >
+                  格式化 JSON
+                </button>
+              </div>
+              <Suspense fallback="加载编辑器…">
+                <Editor
+                  dark={dark}
+                  value={draft.request.text}
+                  onChange={(text) =>
+                    draftSet((old) => ({
+                      ...old,
+                      request: { ...old.request, text },
+                    }))
+                  }
+                />
+              </Suspense>
+              <div className="action">
+                <small>将直接发送到目标地址</small>
+                <button disabled={busy} className="primary" onClick={send}>
+                  <Send />
+                  发送请求
+                </button>
+              </div>
+            </>
+          )}
+          {dialog === "历史记录" && (
+            <>
+              <p>
+                保存所有设备的当前会话，包括未脱敏的正文与请求头。请妥善保护本机数据。
+              </p>
+              <div className="flex">
+                <input
+                  aria-label="会话名"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+                <button
+                  disabled={!name || busy || !list.length}
+                  className="primary"
+                  onClick={() =>
+                    task(async () => setSaved(await session("save", 0, name)))
+                  }
+                >
+                  <Save />
+                  保存当前会话
+                </button>
+              </div>
+              {saved.length ? (
+                saved.map(([id, n, total]) => (
+                  <div className="kv" key={id}>
+                    <span className="ellipsis">
+                      {n}
+                      <br />
+                      <small>
+                        {total} 条 · {new Date(id).toLocaleString()}
+                      </small>
+                    </span>
+                    <div className="flex">
+                      <button
+                        className="border"
+                        onClick={() =>
+                          task(async () => {
+                            if (
+                              list.length &&
+                              !(await confirmAction(
+                                "用此会话替换当前临时记录？",
+                              ))
+                            )
+                              return;
+                            await session("load", id);
+                            reload();
+                            open("");
+                          })
+                        }
+                      >
+                        打开
+                      </button>
+                      <Btn
+                        label="删除已保存会话"
+                        act={() =>
+                          task(async () => {
+                            if (await confirmAction("永久删除该会话？"))
+                              setSaved(await session("remove", id));
+                          })
+                        }
+                      >
+                        <Trash2 />
+                      </Btn>
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <div className="empty">暂无已保存的会话</div>
+              )}
+            </>
+          )}
+          {dialog === "预览脱敏 HAR" && prepared.length > 0 && (
+            <>
+              <p>请逐条检查敏感内容，以下是即将写入的实际记录。</p>
+              <div className="between">
+                <button
+                  disabled={preview <= 0}
+                  onClick={() => page(preview - 1)}
+                >
+                  上一条
+                </button>
+                <span>
+                  {preview + 1} / {prepared.length}
+                </span>
+                <button
+                  disabled={preview >= prepared.length - 1}
+                  onClick={() => page(preview + 1)}
+                >
+                  下一条
+                </button>
+              </div>
+              <Code s={JSON.stringify(prepared[preview], null, 2)} />
+              <div className="action">
+                <button disabled={busy} onClick={saveHar} className="primary">
+                  保存 HAR 文件
+                </button>
+              </div>
+            </>
+          )}
+          {dialog === "导入与导出" && (
+            <>
+              <p>
+                导出当前筛选的 {visible.length}{" "}
+                条记录，自动隐藏常见认证头、密码、令牌与非结构化正文。自定义敏感字段可能保留，请检查文件后再分享。
+              </p>
+              <div className="action">
+                <button disabled={busy} className="border" onClick={importHar}>
+                  从 HAR 导入
+                </button>
+                <button
+                  disabled={!visible.length || busy}
+                  className="primary"
+                  onClick={exportHar}
+                >
+                  导出脱敏 HAR
+                </button>
+              </div>
+            </>
+          )}
+        </Modal>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,31 @@
+{
+  "productName": "FlowLens",
+  "version": "0.1.0",
+  "identifier": "dev.flowlens.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:5173"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "流镜 FlowLens",
+        "width": 1450,
+        "height": 910,
+        "minWidth": 990,
+        "minHeight": 660,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-src 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],"windows":{"nsis":{"languages":["SimpChinese"],"installMode":"currentUser"}},
+    "icon": ["icons/icon.ico"]
+  }
+}

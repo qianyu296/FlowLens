@@ -1,0 +1,23 @@
+.tools/
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+dist/
+release/
+*.log
+.superpowers/
+
+# 本地会话、证书和代理恢复信息
+*.har
+*.sqlite*
+*.db
+*.dpapi
+*.cer
+*.crt
+*.key
+*.pem
+*.pfx
+*.p12
+restore-*.json
+.env
+.env.*
