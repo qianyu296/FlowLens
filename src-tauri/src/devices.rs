@@ -114,7 +114,21 @@ fn get_proxy(addr: &str) -> Res<String> {
     adb(addr, &["shell", "settings", "get", "global", "http_proxy"])
 }
 pub fn owns(current: &str, port: u16) -> bool {
-    current == format!("127.0.0.1:{port}")
+    let target = format!("127.0.0.1:{port}");
+    let cur = current.trim();
+    if cur.is_empty() {
+        return false;
+    }
+    cur == target
+        || cur == format!("http://{target}")
+        || cur
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .all(|part| {
+                let val = part.split_once('=').map(|(_, v)| v).unwrap_or(part).trim();
+                val == target || val == format!("http://{target}")
+            })
 }
 fn key() -> Res<RegKey> {
     RegKey::predef(HKEY_CURRENT_USER)
@@ -204,9 +218,8 @@ fn restore(dir: &Path, name: &str) -> Res<()> {
                 &read_value::<String>(&k, "ProxyServer")?.unwrap_or_default(),
                 port,
             ) {
-                if read_value::<u32>(&k, "ProxyEnable")? == Some(1) {
-                    update(&k, "ProxyEnable", enabled)?
-                }
+                let prev_enabled = enabled.unwrap_or(0);
+                k.set_value("ProxyEnable", &prev_enabled).map_err(err)?;
                 update(&k, "ProxyServer", server)?;
                 notify();
             }
@@ -297,8 +310,8 @@ impl Devices {
         if !valid(name) {
             return Err("未知来源".into());
         }
-        restore(&self.dir, name)?;
         self.active.remove(name);
+        restore(&self.dir, name)?;
         Ok(())
     }
     pub fn attach(&mut self, name: &str, server: Server, system: bool, label: String) -> Res<()> {
@@ -383,6 +396,7 @@ impl Devices {
         for name in self.active.keys().cloned().collect::<Vec<_>>() {
             let _ = self.stop(&name);
         }
+        let _ = self.recover();
     }
 }
 

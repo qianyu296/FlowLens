@@ -93,6 +93,17 @@ type CertState = {
   installed: boolean;
   fingerprint: string;
 };
+type UpdateInfo = {
+  current_version: string;
+  current_commit: string;
+  has_update: boolean;
+  latest_version: string;
+  release_name: string;
+  notes: string;
+  published_at: string;
+  release_url: string;
+  download_url: string;
+};
 type Runtime = {
   active: Record<string, { name: string; addr: string; system: boolean }>;
   pending: string[];
@@ -387,7 +398,10 @@ export default function App() {
     [tlsMode, setTlsMode] = state<TlsMode>("off"),
     [includeText, setIncludeText] = state(""),
     [bypassText, setBypassText] = state(""),
-    [limit, setLimit] = state(Number(localStorage.limit) || 1000);
+    [limit, setLimit] = state(Number(localStorage.limit) || 1000),
+    [update, setUpdate] = state<UpdateInfo | null>(null),
+    [checkingUpdate, setCheckingUpdate] = state(false),
+    [closeToTray, setCloseToTray] = state(localStorage.closeToTray === "true");
   const [rate, setRate] = state<number[]>([]),
     box = ref<HTMLDivElement>(null),
     input = ref<HTMLInputElement>(null),
@@ -486,6 +500,14 @@ export default function App() {
       }
       if (!quit) timer = window.setTimeout(sync, delay);
     }
+    invoke("set_close_behavior", { closeToTray }).catch(() => {});
+    const updateTimer = window.setTimeout(() => {
+      invoke<UpdateInfo>("check_update")
+        .then((u) => {
+          if (!quit) setUpdate(u);
+        })
+        .catch(() => {});
+    }, 2500);
     status()
       .then((s) => {
         setTlsMode(s.tls.mode);
@@ -498,6 +520,7 @@ export default function App() {
     return () => {
       quit = true;
       clearTimeout(timer);
+      clearTimeout(updateTimer);
       window.removeEventListener("resize", onSize);
       document.removeEventListener("visibilitychange", visibility);
     };
@@ -843,6 +866,44 @@ export default function App() {
       );
     });
   }
+  async function checkUpdateNow() {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    setError("");
+    try {
+      const info = await invoke<UpdateInfo>("check_update");
+      setUpdate(info);
+      alertUser(
+        info.has_update
+          ? `发现新版本：${info.latest_version}`
+          : "当前已是最新版本",
+      );
+    } catch (e) {
+      if (dialog) setError(String(e));
+      else alertUser(String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+  function installUpdateNow() {
+    if (!update?.download_url) return;
+    task(async () => {
+      if (
+        !(await confirmAction(
+          "将下载新版安装包，自动恢复系统代理并退出当前 FlowLens，随后启动安装程序。是否继续？",
+        ))
+      )
+        return;
+      await invoke("install_update", { url: update.download_url });
+    });
+  }
+  function toggleCloseToTray(next: boolean) {
+    setCloseToTray(next);
+    localStorage.closeToTray = String(next);
+    invoke("set_close_behavior", { closeToTray: next }).catch((e) =>
+      alertUser(String(e)),
+    );
+  }
   const [prepared, prepare] = state<ReturnType<typeof harEntry>[]>([]);
   const [preview, page] = state(0);
   effect(() => {
@@ -1006,8 +1067,13 @@ export default function App() {
         <Btn label={dark ? "浅色模式" : "深色模式"} act={() => setDark(!dark)}>
           {dark ? <Sun /> : <Moon />}
         </Btn>
-        <Btn label="设置" act={openSettings}>
+        <Btn
+          cls={"icon " + skin.badgeWrap}
+          label={update?.has_update ? "设置（有新版本可用）" : "设置"}
+          act={openSettings}
+        >
           <Settings />
+          {update?.has_update && <span className={skin.redDot} />}
         </Btn>
         <div className="sep" />
         <Btn label="隐藏到系统托盘" act={() => task(() => invoke("hide"))}>
@@ -1562,7 +1628,10 @@ export default function App() {
           已显示 {visible.length} / {list.length} 条
         </span>
         <span className="sep" />
-        <span>FlowLens 0.1.0</span>
+        <button onClick={openSettings}>
+          {update?.has_update && <span className={skin.inlineDot} />}
+          FlowLens 0.1.0{update?.has_update ? " · 有更新" : ""}
+        </button>
       </footer>
       {note && !dialog && <div id="toast">{note}</div>}
 
@@ -1826,6 +1895,67 @@ export default function App() {
                 value={limit}
                 onChange={(e) => setLimit(+e.target.value)}
               />
+              <h3 style={{ marginTop: 14 }}>窗口与退出</h3>
+              <label className={skin.checkRow}>
+                <input
+                  type="checkbox"
+                  checked={!closeToTray}
+                  onChange={(e) => toggleCloseToTray(!e.target.checked)}
+                />
+                关闭窗口时自动停止抓包、恢复本机代理并彻底退出
+              </label>
+              <h3 style={{ marginTop: 14 }}>版本与更新</h3>
+              <div className="between emucard">
+                <span>
+                  <b>
+                    {update?.has_update && <span className={skin.inlineDot} />}
+                    FlowLens v{update?.current_version || "0.1.0"}
+                    {update?.current_commit &&
+                    update.current_commit !== "unknown"
+                      ? ` · ${update.current_commit}`
+                      : ""}
+                  </b>
+                  <br />
+                  <small>
+                    {update?.has_update
+                      ? `发现新版本：${update.latest_version}`
+                      : update
+                        ? "当前已是 GitHub 最新版本"
+                        : "点击右侧检查 GitHub 是否有新版本"}
+                  </small>
+                </span>
+                <div className="flex">
+                  <button
+                    className="border"
+                    disabled={checkingUpdate || busy}
+                    onClick={checkUpdateNow}
+                  >
+                    {checkingUpdate ? "检查中…" : "检查更新"}
+                  </button>
+                  {update?.has_update && update.download_url && (
+                    <button
+                      className="primary"
+                      disabled={busy}
+                      onClick={installUpdateNow}
+                    >
+                      下载并安装
+                    </button>
+                  )}
+                  {update?.release_url && (
+                    <button
+                      className="border"
+                      disabled={busy}
+                      onClick={() =>
+                        task(() =>
+                          invoke("open_release", { url: update.release_url }),
+                        )
+                      }
+                    >
+                      GitHub
+                    </button>
+                  )}
+                </div>
+              </div>
               <div className="action">
                 <button className="primary" disabled={busy} onClick={configure}>
                   应用并保存

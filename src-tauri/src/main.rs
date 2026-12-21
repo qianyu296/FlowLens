@@ -12,7 +12,12 @@ use std::{
     collections::BTreeMap,
     fs,
     net::{IpAddr, Ipv4Addr},
-    sync::{atomic::Ordering, Arc, Mutex},
+    os::windows::process::CommandExt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 use store::*;
 use tauri::{AppHandle, Manager, State};
@@ -21,6 +26,7 @@ struct App {
     db: Arc<Store>,
     devices: Arc<Mutex<Devices>>,
     control: Mutex<Option<control::ControlServer>>,
+    close_to_tray: AtomicBool,
 }
 #[tauri::command]
 async fn rows(app: State<'_, App>, after: i64) -> Res<Vec<Row>> {
@@ -265,6 +271,166 @@ async fn import_rows(app: State<'_, App>, records: Vec<Record>) -> Res<()> {
 fn hide(window: tauri::WebviewWindow) -> Res<()> {
     window.hide().map_err(err)
 }
+#[tauri::command]
+fn set_close_behavior(app: State<'_, App>, close_to_tray: bool) {
+    app.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+}
+
+const GITHUB_REPO: &str = "qianyu296/FlowLens";
+const BUILD_COMMIT: &str = env!("FLOWLENS_COMMIT");
+
+fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let clean = s.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn update_client(direct: bool) -> Res<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("FlowLens/{}", env!("CARGO_PKG_VERSION")));
+    if direct {
+        b = b.no_proxy();
+    }
+    b.build().map_err(err)
+}
+
+#[tauri::command]
+async fn check_update() -> Res<Value> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=5");
+    let resp = match update_client(true)?.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => update_client(false)?.get(&url).send().await.map_err(err)?,
+    };
+    if !resp.status().is_success() {
+        return Err(format!("检查更新失败（HTTP {}）", resp.status().as_u16()));
+    }
+    let bytes = resp.bytes().await.map_err(err)?;
+    let releases: Vec<Value> = serde_json::from_slice(&bytes).map_err(err)?;
+    let cur_ver = env!("CARGO_PKG_VERSION");
+    let cur_sem = parse_semver(cur_ver).unwrap_or((0, 0, 0));
+
+    let find_setup = |rel: &Value| -> Option<String> {
+        rel.get("assets")?
+            .as_array()?
+            .iter()
+            .find(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .is_some_and(|n| n.ends_with("-setup.exe"))
+            })
+            .and_then(|a| a.get("browser_download_url"))
+            .and_then(|u| u.as_str())
+            .map(String::from)
+    };
+
+    let mut chosen: Option<(&Value, bool, String)> = None;
+    for rel in &releases {
+        if rel.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(sem) = parse_semver(tag) {
+            if sem > cur_sem {
+                chosen = Some((rel, true, tag.to_string()));
+                break;
+            }
+        }
+    }
+    if chosen.is_none() {
+        if let Some(rel) = releases.iter().find(|r| {
+            r.get("draft").and_then(|v| v.as_bool()) != Some(true)
+                && r.get("tag_name").and_then(|v| v.as_str()) == Some("latest")
+        }) {
+            let target = rel
+                .get("target_commitish")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let short = if target.len() >= 7 { &target[..7] } else { target };
+            let newer = BUILD_COMMIT != "unknown"
+                && short.len() >= 7
+                && !short.eq_ignore_ascii_case(BUILD_COMMIT)
+                && find_setup(rel).is_some();
+            chosen = Some((rel, newer, format!("latest ({short})")));
+        }
+    }
+
+    if let Some((rel, has_update, label)) = chosen {
+        Ok(json!({
+            "current_version": cur_ver,
+            "current_commit": BUILD_COMMIT,
+            "has_update": has_update,
+            "latest_version": label,
+            "release_name": rel.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            "notes": rel.get("body").and_then(|v| v.as_str()).unwrap_or(""),
+            "published_at": rel.get("published_at").and_then(|v| v.as_str()).unwrap_or(""),
+            "release_url": rel.get("html_url").and_then(|v| v.as_str()).unwrap_or(""),
+            "download_url": find_setup(rel).unwrap_or_default()
+        }))
+    } else {
+        Ok(json!({
+            "current_version": cur_ver,
+            "current_commit": BUILD_COMMIT,
+            "has_update": false,
+            "latest_version": format!("v{cur_ver}"),
+            "release_name": "",
+            "notes": "",
+            "published_at": "",
+            "release_url": format!("https://github.com/{GITHUB_REPO}/releases"),
+            "download_url": ""
+        }))
+    }
+}
+
+#[tauri::command]
+async fn open_release(url: String) -> Res<()> {
+    if !url.starts_with(&format!("https://github.com/{GITHUB_REPO}/")) {
+        return Err("仅允许打开 FlowLens 官方 GitHub 页面".into());
+    }
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", &url])
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(err)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn install_update(handle: AppHandle, url: String) -> Res<()> {
+    let prefix = format!("https://github.com/{GITHUB_REPO}/releases/download/");
+    if !url.starts_with(&prefix) || !url.ends_with(".exe") {
+        return Err("无效的安装包下载地址".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .user_agent(format!("FlowLens/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(err)?;
+    let resp = client.get(&url).send().await.map_err(err)?;
+    if !resp.status().is_success() {
+        return Err(format!("下载安装包失败（HTTP {}）", resp.status().as_u16()));
+    }
+    let bytes = resp.bytes().await.map_err(err)?;
+    let installer = std::env::temp_dir().join("FlowLens-Update-setup.exe");
+    fs::write(&installer, &bytes).map_err(err)?;
+    // Restore proxy and release sockets before launching installer & exiting.
+    cleanup(&handle);
+    std::process::Command::new(&installer)
+        .spawn()
+        .map_err(err)?;
+    handle.exit(0);
+    Ok(())
+}
+
+fn cleanup(handle: &AppHandle) {
+    let state = handle.state::<App>();
+    state.control.lock().unwrap().take();
+    state.devices.lock().unwrap().close();
+}
+
 fn show(handle: &AppHandle) {
     if let Some(w) = handle.get_webview_window("main") {
         let _ = w.show();
@@ -276,6 +442,18 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|h, _, _| show(h)))
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let handle = window.app_handle();
+                if handle.state::<App>().close_to_tray.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    cleanup(handle);
+                    handle.exit(0);
+                }
+            }
+        })
         .setup(|app| {
             let dir = app.path().app_local_data_dir()?;
             fs::create_dir_all(&dir)?;
@@ -311,6 +489,7 @@ fn main() {
                 db,
                 devices,
                 control: Mutex::new(ctl),
+                close_to_tray: AtomicBool::new(false),
             });
             let open = tauri::menu::MenuItem::with_id(app, "open", "显示流镜", true, None::<&str>)?;
             let exit =
@@ -323,7 +502,8 @@ fn main() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|a, e| {
                     if e.id.as_ref() == "quit" {
-                        a.exit(0)
+                        cleanup(a);
+                        a.exit(0);
                     } else {
                         show(a)
                     }
@@ -357,15 +537,20 @@ fn main() {
             save_file,
             load_har,
             import_rows,
-            hide
+            hide,
+            set_close_behavior,
+            check_update,
+            open_release,
+            install_update
         ])
         .build(tauri::generate_context!())
         .expect("无法启动流镜")
         .run(|a, event| {
-            if let tauri::RunEvent::Exit = event {
-                let state = a.state::<App>();
-                state.control.lock().unwrap().take();
-                state.devices.lock().unwrap().close();
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                cleanup(a);
             }
         });
 }
