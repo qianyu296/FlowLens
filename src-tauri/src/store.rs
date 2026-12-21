@@ -330,4 +330,216 @@ impl Store {
             .map_err(err)?;
         Ok(v)
     }
+    pub fn count(&self) -> Res<i64> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM live", [], |r| r.get(0))
+            .map_err(err)
+    }
+    pub fn query(&self, f: &QueryFilter) -> Res<Vec<Row>> {
+        let limit = f.limit.clamp(1, 500);
+        let db = self.db.lock().unwrap();
+        let sql = if f.after.is_some() {
+            "SELECT id,summary,body FROM live WHERE id>?1 ORDER BY id ASC"
+        } else {
+            "SELECT id,summary,body FROM live ORDER BY id DESC"
+        };
+        let mut stmt = db.prepare(sql).map_err(err)?;
+        let mut rows_it = if let Some(after) = f.after {
+            stmt.query([after]).map_err(err)?
+        } else {
+            stmt.query([]).map_err(err)?
+        };
+        let q_lower = f
+            .q
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let host_lower = f
+            .host
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let source_lower = f
+            .source
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let method_upper = f
+            .method
+            .as_deref()
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let status_spec = f
+            .status
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut out = Vec::with_capacity(limit.min(128));
+        while let Some(item) = rows_it.next().map_err(err)? {
+            let mut r: Row =
+                serde_json::from_str(&item.get::<_, String>(1).map_err(err)?).map_err(err)?;
+            r.id = item.get(0).map_err(err)?;
+            if let Some(ref src) = source_lower {
+                if !r.source.to_ascii_lowercase().contains(src) {
+                    continue;
+                }
+            }
+            if let Some(ref m) = method_upper {
+                if !r.method.eq_ignore_ascii_case(m) {
+                    continue;
+                }
+            }
+            if let Some(ref h) = host_lower {
+                let parsed_host = reqwest::Url::parse(&r.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                if !parsed_host.contains(h) {
+                    continue;
+                }
+            }
+            if let Some(ref st) = status_spec {
+                let matched = match st.as_str() {
+                    "error" | "err" | "fail" => r.status == 0 || r.status >= 400 || !r.business.is_empty(),
+                    "2xx" => (200..300).contains(&r.status),
+                    "3xx" => (300..400).contains(&r.status),
+                    "4xx" => (400..500).contains(&r.status),
+                    "5xx" => (500..600).contains(&r.status),
+                    other => other.parse::<u16>().is_ok_and(|code| r.status == code),
+                };
+                if !matched {
+                    continue;
+                }
+            }
+            if let Some(ms) = f.slow_ms {
+                if r.ms < ms {
+                    continue;
+                }
+            }
+            if f.starred == Some(true) && !r.star {
+                continue;
+            }
+            if f.only_api {
+                if r.method == "CONNECT" {
+                    continue;
+                }
+                let path = reqwest::Url::parse(&r.url)
+                    .ok()
+                    .map(|u| u.path().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if [
+                    ".png", ".jpg", ".jpeg", ".svg", ".ico", ".woff", ".woff2", ".webp", ".css",
+                    ".js", ".gif", ".map",
+                ]
+                .iter()
+                .any(|ext| path.ends_with(ext))
+                {
+                    continue;
+                }
+            }
+            if let Some(ref q) = q_lower {
+                let meta_hit = r.url.to_ascii_lowercase().contains(q)
+                    || r.method.to_ascii_lowercase().contains(q)
+                    || r.source.to_ascii_lowercase().contains(q)
+                    || r.business.to_ascii_lowercase().contains(q)
+                    || r.note.to_ascii_lowercase().contains(q);
+                if !meta_hit {
+                    let body_json = item.get::<_, String>(2).map_err(err)?;
+                    if !body_json.to_ascii_lowercase().contains(q) {
+                        continue;
+                    }
+                }
+            }
+            out.push(r);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct QueryFilter {
+    pub after: Option<i64>,
+    pub limit: usize,
+    pub host: Option<String>,
+    pub source: Option<String>,
+    pub method: Option<String>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub slow_ms: Option<u64>,
+    pub starred: Option<bool>,
+    pub only_api: bool,
+}
+
+fn is_sensitive_key(k: &str) -> bool {
+    let l = k.to_ascii_lowercase();
+    l.contains("authorization")
+        || l.contains("authorisation")
+        || l.contains("cookie")
+        || l.contains("token")
+        || l.contains("api-key")
+        || l.contains("api_key")
+        || l.contains("apikey")
+        || l.contains("password")
+        || l.contains("passwd")
+        || l.contains("secret")
+        || l.contains("session")
+        || l.contains("credential")
+        || l.contains("signature")
+        || l == "pwd"
+        || l == "key"
+        || l == "auth"
+        || l.ends_with("-auth")
+        || l.ends_with("_auth")
+        || l.starts_with("auth-")
+        || l.starts_with("auth_")
+}
+
+pub fn redact_url(raw: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_fragment(None);
+    let pairs: Vec<(String, String)> = u
+        .query_pairs()
+        .map(|(k, v)| {
+            if is_sensitive_key(&k) {
+                (k.into_owned(), "***".into())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if !pairs.is_empty() {
+        let mut ser = u.query_pairs_mut();
+        ser.clear();
+        for (k, v) in pairs {
+            ser.append_pair(&k, &v);
+        }
+    }
+    u.to_string()
+}
+
+pub fn redact_record(rec: &Record) -> Record {
+    let mut out = rec.clone();
+    out.row.url = redact_url(&out.row.url);
+    for part in [&mut out.request, &mut out.response] {
+        for (k, v) in &mut part.headers {
+            if is_sensitive_key(k) {
+                *v = "***".into();
+            } else if k.eq_ignore_ascii_case("referer") || k.eq_ignore_ascii_case("location") {
+                *v = redact_url(v);
+            }
+        }
+    }
+    out
+}
+

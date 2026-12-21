@@ -185,3 +185,68 @@ fn tls_config_rules_and_persistence() {
     let _ = std::fs::remove_dir(dir);
 }
 
+#[tokio::test]
+async fn query_redaction_and_control_api() {
+    let dir = std::env::temp_dir().join(format!("flowlens-ctl-{}", store::now()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = store::Store::new(":memory:").unwrap();
+    let mut r = store::Record::default();
+    r.row.method = "POST".into();
+    r.row.url = "https://api.example.com/v1/orders?token=secret123&page=1".into();
+    r.row.source = "本机".into();
+    r.row.status = 500;
+    r.row.ms = 1200;
+    r.request.headers = vec![
+        ("authorization".into(), "Bearer supersecret".into()),
+        ("content-type".into(), "application/json".into()),
+    ];
+    r.response.text = r#"{"error":"boom"}"#.into();
+    let id = db.push(r).unwrap();
+
+    let devices = Arc::new(Mutex::new(devices::Devices {
+        dir: dir.clone(),
+        active: std::collections::BTreeMap::new(),
+    }));
+    let srv = control::start(dir.clone(), db.clone(), devices).await.unwrap();
+    let info: control::ControlInfo =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("control.json")).unwrap()).unwrap();
+
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let unauth = http
+        .get(format!("http://{}/v1/status", srv.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let list_text = http
+        .get(format!("http://{}/v1/requests?status=5xx&q=boom&only_api=true", srv.addr))
+        .bearer_auth(&info.token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_str(&list_text).unwrap();
+    assert_eq!(list["returned"], 1);
+    assert!(list["rows"][0]["url"].as_str().unwrap().contains("token=%2A%2A%2A") || list["rows"][0]["url"].as_str().unwrap().contains("token=***"));
+
+    let detail_text = http
+        .get(format!("http://{}/v1/requests/{id}", srv.addr))
+        .bearer_auth(&info.token)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail_text).unwrap();
+    assert_eq!(detail["request"]["headers"][0][1], "***");
+
+    drop(srv);
+    assert!(!dir.join("control.json").exists());
+    let _ = std::fs::remove_dir(dir);
+}
+
+

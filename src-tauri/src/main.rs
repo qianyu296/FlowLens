@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod control;
 mod devices;
 mod proxy;
 mod store;
@@ -19,6 +20,7 @@ use tauri_plugin_dialog::DialogExt;
 struct App {
     db: Arc<Store>,
     devices: Arc<Mutex<Devices>>,
+    control: Mutex<Option<control::ControlServer>>,
 }
 #[tauri::command]
 async fn rows(app: State<'_, App>, after: i64) -> Res<Vec<Row>> {
@@ -287,16 +289,28 @@ fn main() {
                     Err(e) => *db.error.lock().unwrap() = format!("加载调试证书失败 · {e}"),
                 }
             }
-            let devices = Devices {
-                dir,
+            let devices = Arc::new(Mutex::new(Devices {
+                dir: dir.clone(),
                 active: BTreeMap::new(),
-            };
-            if let Err(e) = devices.recover() {
+            }));
+            if let Err(e) = devices.lock().unwrap().recover() {
                 *db.error.lock().unwrap() = e
             }
+            let ctl = match tauri::async_runtime::block_on(control::start(
+                dir,
+                db.clone(),
+                devices.clone(),
+            )) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    *db.error.lock().unwrap() = format!("本地控制服务启动失败 · {e}");
+                    None
+                }
+            };
             app.manage(App {
                 db,
-                devices: Arc::new(Mutex::new(devices)),
+                devices,
+                control: Mutex::new(ctl),
             });
             let open = tauri::menu::MenuItem::with_id(app, "open", "显示流镜", true, None::<&str>)?;
             let exit =
@@ -349,7 +363,9 @@ fn main() {
         .expect("无法启动流镜")
         .run(|a, event| {
             if let tauri::RunEvent::Exit = event {
-                a.state::<App>().devices.lock().unwrap().close();
+                let state = a.state::<App>();
+                state.control.lock().unwrap().take();
+                state.devices.lock().unwrap().close();
             }
         });
 }

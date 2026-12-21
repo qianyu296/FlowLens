@@ -28,3 +28,46 @@ npm run tauri -- dev
 ```
 
 运行 `npm run tauri -- build --bundles nsis` 生成安装包。GNU 目标需随 EXE 分发 WebView2Loader.dll。新克隆的仓库不含 `.tools`，请直接使用本机已配置的工具链，跳过仅供原隔离环境使用的 `env.ps1`。
+
+## CLI 与 MCP Server
+
+FlowLens 桌面端运行时会自动在 `127.0.0.1` 随机端口启动本地控制接口，并将连接信息写入 `%LOCALAPPDATA%\dev.flowlens.desktop\control.json`（退出时自动清理）。配套控制台程序 `flowlens-cli.exe` 支持直接命令行调试以及作为 **MCP Server** 接入 AI 客户端（Antigravity、Cursor、Claude Desktop 等）。
+
+### 常用 CLI 命令
+
+```powershell
+# 查看运行状态、活动代理、证书与 HTTPS 配置
+flowlens-cli status
+
+# 列出最近 20 条接口请求（自动排除 CONNECT 与静态资源）
+flowlens-cli list --api --limit 20
+
+# 查看单条请求详情（默认脱敏，加 --raw 查看原始头与参数）
+flowlens-cli show 42
+
+# 实时跟踪流量
+flowlens-cli watch --api
+
+# 切换 HTTPS 全局解析 / 添加通配符规则 / 跳过证书固定域名
+flowlens-cli tls set --mode all
+flowlens-cli tls add *.example.com
+flowlens-cli tls bypass pinned.example.com
+```
+
+### MCP Server 配置（stdio）
+
+在支持 MCP 的客户端配置中加入：
+
+```json
+{
+  "mcpServers": {
+    "flowlens": {
+      "command": "C:\\path\\to\\flowlens-cli.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+提供工具：`flowlens_status`、`flowlens_list_requests`、`flowlens_get_request`、`flowlens_search_requests`、`flowlens_configure_https`、`flowlens_control_capture`、`flowlens_replay_request`、`flowlens_manage_sessions`、`flowlens_manage_device`。
+
