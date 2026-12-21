@@ -729,18 +729,60 @@ async fn install_update(handle: AppHandle, url: String) -> Res<()> {
     // Restore proxy and release sockets before launching in-place silent upgrade & exiting.
     cleanup(&handle);
 
-    let current_exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(String::from))
-        .unwrap_or_default();
+    let current_exe_path = std::env::current_exe().ok();
+    let current_exe = current_exe_path
+        .as_ref()
+        .and_then(|p| p.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let install_dir = current_exe_path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.to_str())
+        .unwrap_or_default()
+        .to_string();
     let installer_str = installer.to_string_lossy().to_string();
-    // Run NSIS silently (/S) to overwrite in-place while preserving %LOCALAPPDATA%\dev.flowlens.desktop,
-    // then relaunch FlowLens automatically.
-    let script = format!(
-        "ping 127.0.0.1 -n 2 >nul && \"{installer_str}\" /S && (if exist \"%LOCALAPPDATA%\\FlowLens\\flowlens.exe\" (start \"\" \"%LOCALAPPDATA%\\FlowLens\\flowlens.exe\") else (start \"\" \"{current_exe}\"))"
+    let pid = std::process::id();
+    let ps_path = std::env::temp_dir().join("flowlens-update.ps1");
+    let ps_script = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id {pid} -Timeout 15
+if (Get-Process -Id {pid}) {{
+    Stop-Process -Id {pid} -Force
+    Start-Sleep -Milliseconds 500
+}}
+Start-Sleep -Milliseconds 500
+$installer = '{installer}'
+$exe = '{exe}'
+$dir = '{dir}'
+$argStr = if ($dir) {{ "/S /D=$dir" }} else {{ "/S" }}
+$p = Start-Process -FilePath $installer -ArgumentList $argStr -Wait -PassThru
+if ($p -and $p.ExitCode -eq 0) {{
+    if ($exe -and (Test-Path $exe)) {{
+        Start-Process -FilePath $exe
+    }} elseif (Test-Path "$env:LOCALAPPDATA\FlowLens\flowlens.exe") {{
+        Start-Process -FilePath "$env:LOCALAPPDATA\FlowLens\flowlens.exe"
+    }}
+}} else {{
+    Start-Process -FilePath $installer
+}}
+"#,
+        pid = pid,
+        installer = installer_str.replace('\'', "''"),
+        exe = current_exe.replace('\'', "''"),
+        dir = install_dir.replace('\'', "''"),
     );
-    std::process::Command::new("cmd")
-        .args(["/C", &script])
+    fs::write(&ps_path, ps_script).map_err(err)?;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            &ps_path.to_string_lossy(),
+        ])
         .creation_flags(0x08000000)
         .spawn()
         .map_err(err)?;
