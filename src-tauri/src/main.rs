@@ -330,8 +330,17 @@ fn eval_manifest_update(manifest: &Value, cur_ver: &str, cur_sem: (u64, u64, u64
         return None;
     }
 
-    let remote_sem = parse_semver(tag).or_else(|| parse_semver(version));
-    let (has_update, label) = if let Some(sem) = remote_sem {
+    let (has_update, label) = if tag == "latest" {
+        let short = if commit.len() >= 7 { &commit[..7] } else { commit };
+        let ver_newer = parse_semver(version).is_some_and(|sem| sem > cur_sem);
+        let ver_not_older = parse_semver(version).is_none_or(|sem| sem >= cur_sem);
+        let commit_newer = ver_not_older
+            && BUILD_COMMIT != "unknown"
+            && short.len() >= 7
+            && !short.eq_ignore_ascii_case(BUILD_COMMIT);
+        let newer = (ver_newer || commit_newer) && !download_url.is_empty();
+        (newer, format!("latest ({short})"))
+    } else if let Some(sem) = parse_semver(tag).or_else(|| parse_semver(version)) {
         let newer = sem > cur_sem && !download_url.is_empty();
         let lbl = if tag.starts_with('v') {
             tag.to_string()
@@ -339,13 +348,6 @@ fn eval_manifest_update(manifest: &Value, cur_ver: &str, cur_sem: (u64, u64, u64
             format!("v{version}")
         };
         (newer, lbl)
-    } else if tag == "latest" {
-        let short = if commit.len() >= 7 { &commit[..7] } else { commit };
-        let newer = BUILD_COMMIT != "unknown"
-            && short.len() >= 7
-            && !short.eq_ignore_ascii_case(BUILD_COMMIT)
-            && !download_url.is_empty();
-        (newer, format!("latest ({short})"))
     } else {
         (false, tag.to_string())
     };

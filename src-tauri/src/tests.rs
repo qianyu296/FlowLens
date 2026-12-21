@@ -279,6 +279,18 @@ fn update_manifest_and_web_fallback_parsing() {
     assert_eq!(res["has_update"], true);
     assert_eq!(res["latest_version"], "v0.3.0");
 
+    let dev_manifest = serde_json::json!({
+        "version": "0.2.0",
+        "tag": "latest",
+        "commit": "5445c3f",
+        "download_url": "https://github.com/qianyu296/FlowLens/releases/download/latest/FlowLens_0.2.0_x64-setup.exe"
+    });
+    let dev_res = super::eval_manifest_update(&dev_manifest, "0.2.0", (0, 2, 0)).unwrap();
+    assert_eq!(dev_res["latest_version"], "latest (5445c3f)");
+    if super::BUILD_COMMIT != "unknown" && !super::BUILD_COMMIT.eq_ignore_ascii_case("5445c3f") {
+        assert_eq!(dev_res["has_update"], true);
+    }
+
     let atom = r#"
 <feed>
   <entry>
