@@ -218,9 +218,14 @@ fn restore(dir: &Path, name: &str) -> Res<()> {
                 &read_value::<String>(&k, "ProxyServer")?.unwrap_or_default(),
                 port,
             ) {
-                let prev_enabled = enabled.unwrap_or(0);
+                let self_ref = server.as_deref().is_some_and(|s| owns(s, port));
+                let (prev_enabled, prev_server) = if self_ref {
+                    (0u32, None)
+                } else {
+                    (enabled.unwrap_or(0), server)
+                };
                 k.set_value("ProxyEnable", &prev_enabled).map_err(err)?;
-                update(&k, "ProxyServer", server)?;
+                update(&k, "ProxyServer", prev_server)?;
                 notify();
             }
         }
@@ -442,9 +447,28 @@ impl Devices {
         if !valid(name) {
             return Err("未知来源".into());
         }
-        self.active.remove(name);
-        restore(&self.dir, name)?;
-        Ok(())
+        let removed = self.active.remove(name);
+        let res = restore(&self.dir, name);
+        if name == "local" {
+            if let Some((srv, dev)) = removed {
+                if dev.system {
+                    if let Ok(k) = key() {
+                        if owns(
+                            &read_value::<String>(&k, "ProxyServer")
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default(),
+                            srv.addr.port(),
+                        ) {
+                            let _ = k.set_value("ProxyEnable", &0u32);
+                            let _ = update::<String>(&k, "ProxyServer", None);
+                            notify();
+                        }
+                    }
+                }
+            }
+        }
+        res
     }
     pub fn attach(&mut self, name: &str, server: Server, system: bool, label: String) -> Res<()> {
         let port = server.addr.port();
@@ -461,9 +485,12 @@ impl Devices {
                 if read_value::<String>(&k, "AutoConfigURL")?.is_some_and(|s| !s.is_empty()) {
                     return Err("检测到 PAC 配置，请使用手动代理模式".into());
                 }
+                let prev_server = read_value::<String>(&k, "ProxyServer")?;
+                let prev_enabled = read_value::<u32>(&k, "ProxyEnable")?;
+                let is_leftover = prev_server.as_deref().is_some_and(|s| owns(s, port));
                 save(Snapshot::Windows {
-                    server: read_value(&k, "ProxyServer")?,
-                    enabled: read_value(&k, "ProxyEnable")?,
+                    server: if is_leftover { None } else { prev_server },
+                    enabled: if is_leftover { Some(0) } else { prev_enabled },
                     port,
                 })?;
                 k.set_value("ProxyServer", &format!("127.0.0.1:{port}"))
