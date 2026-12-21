@@ -263,6 +263,124 @@ async fn query_redaction_and_control_api() {
     let _ = std::fs::remove_dir(dir);
 }
 
+#[tokio::test]
+async fn ruleset_mock_rewrite_and_breakpoint() {
+    let db = store::Store::new(":memory:").unwrap();
+    // 1. Ordered business ruleset: first enabled rule wins.
+    let rs = store::Ruleset {
+        business: vec![
+            store::BusinessRule {
+                id: "b1".into(),
+                name: "禁用规则".into(),
+                enabled: false,
+                domain: "*.demo.test".into(),
+                path: "/v1".into(),
+                field: "ok".into(),
+                equals: "false".into(),
+                message: "msg".into(),
+            },
+            store::BusinessRule {
+                id: "b2".into(),
+                name: "第二规则".into(),
+                enabled: true,
+                domain: "*.demo.test".into(),
+                path: "/v1".into(),
+                field: "ok".into(),
+                equals: "false".into(),
+                message: "msg".into(),
+            },
+        ],
+        mocks: vec![
+            store::MockRule {
+                id: "m1".into(),
+                name: "订单模拟".into(),
+                enabled: true,
+                kind: "mock".into(),
+                domain: "mock.local".into(),
+                path: "/orders".into(),
+                method: "GET".into(),
+                status: 201,
+                content_type: "application/json".into(),
+                headers: vec![("x-mock".into(), "yes".into())],
+                body: r#"{"ok":false,"msg":"模拟库存不足"}"#.into(),
+                delay_ms: 0,
+            },
+            store::MockRule {
+                id: "rw1".into(),
+                name: "改写响应".into(),
+                enabled: true,
+                kind: "rewrite".into(),
+                domain: "127.0.0.1".into(),
+                path: "/rw".into(),
+                method: "".into(),
+                status: 202,
+                content_type: "".into(),
+                headers: vec![("x-rewritten".into(), "1".into())],
+                body: r#"{"rewritten":true}"#.into(),
+                delay_ms: 0,
+            },
+        ],
+        breakpoints: vec![],
+    }
+    .normalized()
+    .unwrap();
+    *db.ruleset.write().unwrap() = rs;
+
+    let srv = proxy::listen(
+        "127.0.0.1:0".parse().unwrap(),
+        "local".into(),
+        "本机".into(),
+        None,
+        db.clone(),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{}", srv.addr)).unwrap())
+        .build()
+        .unwrap();
+
+    // Test Mock (does not hit any real upstream server!)
+    let mock_res = client.get("http://mock.local/orders").send().await.unwrap();
+    assert_eq!(mock_res.status(), 201);
+    assert_eq!(mock_res.headers().get("x-mock").unwrap(), "yes");
+    assert_eq!(
+        mock_res.text().await.unwrap(),
+        r#"{"ok":false,"msg":"模拟库存不足"}"#
+    );
+
+    // Test Rewrite (hits local upstream and preserves original!)
+    let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut s, _) = up.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf).await;
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"original\":true}")
+            .await
+            .unwrap();
+    });
+    let rw_res = client
+        .get(format!("http://{up_addr}/rw"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rw_res.status(), 202);
+    assert_eq!(rw_res.text().await.unwrap(), r#"{"rewritten":true}"#);
+
+    let rows = db.list(0).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].modified.contains("Mock"));
+    assert!(rows[1].modified.contains("改写"));
+    let rw_detail = db.detail(rows[1].id).unwrap();
+    assert_eq!(
+        rw_detail.original.unwrap().text,
+        r#"{"original":true}"#
+    );
+}
+
+
 #[test]
 fn update_manifest_and_web_fallback_parsing() {
     let manifest = serde_json::json!({

@@ -133,6 +133,51 @@ async fn cert_op(app: State<'_, App>, op: String) -> Res<Value> {
     }
 }
 #[tauri::command]
+fn get_rules(app: State<'_, App>) -> Value {
+    json!({
+        "ruleset": *app.db.ruleset.read().unwrap(),
+        "can_rollback": app.db.prev_ruleset.read().unwrap().is_some()
+    })
+}
+#[tauri::command]
+fn save_rules(app: State<'_, App>, ruleset: Ruleset) -> Res<Value> {
+    let next = ruleset.normalized()?;
+    let dir = app.devices.lock().unwrap().dir.clone();
+    let prev = app.db.ruleset.read().unwrap().clone();
+    next.save(&dir)?;
+    *app.db.prev_ruleset.write().unwrap() = Some(prev);
+    let any_bp = next.breakpoints.iter().any(|b| b.enabled);
+    *app.db.ruleset.write().unwrap() = next.clone();
+    if !any_bp {
+        app.db.release_all_breaks();
+    }
+    Ok(json!({
+        "ruleset": next,
+        "can_rollback": true
+    }))
+}
+#[tauri::command]
+fn rollback_rules(app: State<'_, App>) -> Res<Value> {
+    let prev = app
+        .db
+        .prev_ruleset
+        .write()
+        .unwrap()
+        .take()
+        .ok_or("没有可回滚的上一版规则")?;
+    let dir = app.devices.lock().unwrap().dir.clone();
+    prev.save(&dir)?;
+    *app.db.ruleset.write().unwrap() = prev.clone();
+    Ok(json!({
+        "ruleset": prev,
+        "can_rollback": false
+    }))
+}
+#[tauri::command]
+fn resolve_break(app: State<'_, App>, id: String, decision: BreakDecision) -> Res<bool> {
+    Ok(app.db.resolve_break(&id, decision))
+}
+#[tauri::command]
 async fn state(app: State<'_, App>) -> Res<Value> {
     let d = app.devices.lock().unwrap();
     let mut active = BTreeMap::new();
@@ -148,6 +193,11 @@ async fn state(app: State<'_, App>) -> Res<Value> {
         .map(|a| a.ip().to_string());
     let tls = app.db.tls.read().unwrap().clone();
     let cert = cert_info(&app.db);
+    let rs = app.db.ruleset.read().unwrap();
+    let rules_active = rs.business.iter().filter(|r| r.enabled).count()
+        + rs.mocks.iter().filter(|m| m.enabled).count()
+        + rs.breakpoints.iter().filter(|b| b.enabled).count();
+    drop(rs);
     Ok(json!({
         "active": active,
         "pending": d.pending(),
@@ -157,7 +207,9 @@ async fn state(app: State<'_, App>) -> Res<Value> {
         "paused_sources": app.db.paused_source_list(),
         "warning": *app.db.error.lock().unwrap(),
         "tls": tls,
-        "cert": cert
+        "cert": cert,
+        "pending_breaks": app.db.pending_breaks(),
+        "rules_active": rules_active
     }))
 }
 #[tauri::command]
@@ -846,6 +898,7 @@ fn cli_set_path(app: State<'_, App>, enable: bool) -> Res<Value> {
 
 fn cleanup(handle: &AppHandle) {
     let state = handle.state::<App>();
+    state.db.release_all_breaks();
     state.control.lock().unwrap().take();
     state.devices.lock().unwrap().close();
 }
@@ -880,6 +933,7 @@ fn main() {
             let tls_cfg = TlsConfig::load(&dir);
             let need_ca = tls_cfg.active() || tls::Ca::exists(&dir);
             *db.tls.write().unwrap() = tls_cfg;
+            *db.ruleset.write().unwrap() = Ruleset::load(&dir);
             if need_ca {
                 match tls::Ca::load(&dir) {
                     Ok(ca) => *db.ca.write().unwrap() = Some(ca),
@@ -1002,7 +1056,11 @@ fn main() {
             open_release,
             install_update,
             cli_info,
-            cli_set_path
+            cli_set_path,
+            get_rules,
+            save_rules,
+            rollback_rules,
+            resolve_break
         ])
         .build(tauri::generate_context!())
         .expect("无法启动流镜")

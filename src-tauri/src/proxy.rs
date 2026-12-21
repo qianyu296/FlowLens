@@ -419,38 +419,214 @@ impl Drop for Capture {
         }
     }
 }
+fn apply_header_overrides(base: &mut Vec<(String, String)>, overrides: &[(String, String)]) {
+    for (k, v) in overrides {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        base.retain(|(ek, _)| !ek.eq_ignore_ascii_case(key));
+        base.push((key.to_string(), v.trim().to_string()));
+    }
+}
+
+fn build_headers_map(pairs: &[(String, String)], strip_encoding: bool) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (k, v) in pairs {
+        if strip_encoding
+            && (k.eq_ignore_ascii_case("content-encoding")
+                || k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            hyper::header::HeaderName::from_bytes(k.as_bytes()),
+            hyper::header::HeaderValue::from_str(v),
+        ) {
+            map.append(name, val);
+        }
+    }
+    clean(map)
+}
+
+fn full_response(status: u16, headers_map: HeaderMap, body: Bytes) -> Response<Out> {
+    let mut out = Response::builder().status(status);
+    *out.headers_mut().unwrap() = headers_map;
+    out.body(
+        Full::new(body)
+            .map_err(|never| match never {})
+            .boxed_unsync(),
+    )
+    .unwrap()
+}
+
 async fn forward(req: Request<Incoming>, c: Context, url: String) -> Response<Out> {
     let start = Instant::now();
     let enabled = !c.db.is_paused(&c.source_key);
     let (p, body) = req.into_parts();
+    let method_str = p.method.to_string();
+    let (host, path) = reqwest::Url::parse(&url)
+        .ok()
+        .map(|u| {
+            (
+                u.host_str().unwrap_or_default().to_ascii_lowercase(),
+                u.path().to_string(),
+            )
+        })
+        .unwrap_or_default();
+
+    let (mock_rule, rewrite_rule, req_break, res_break) = {
+        let rs = c.db.ruleset.read().unwrap();
+        (
+            rs.find_mock(&host, &path, &method_str, "mock"),
+            rs.find_mock(&host, &path, &method_str, "rewrite"),
+            rs.find_breakpoint(&host, &path, &method_str, "request"),
+            rs.find_breakpoint(&host, &path, &method_str, "response"),
+        )
+    };
+
     let mut r = Record::default();
     r.row = Row {
         ts: now(),
-        method: p.method.to_string(),
+        method: method_str.clone(),
         url: url.clone(),
         source: c.source.clone(),
         ..Default::default()
     };
     r.request.headers = headers(&p.headers);
-    let mut builder = c
-        .client
-        .request(p.method.clone(), &url)
-        .headers(clean(p.headers));
-    let input = Arc::new(Mutex::new(Preview::default()));
-    if !hyper::body::Body::is_end_stream(&body) {
-        let cap = input.clone();
-        builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream().inspect(
-            move |b| {
-                if enabled {
-                    if let Ok(b) = b {
-                        cap.lock().unwrap().add(b)
-                    }
-                }
-            },
-        )))
+
+    // 1. Mock response (does not hit upstream)
+    if let Some(m) = mock_rule {
+        if let Ok(collected) = body.collect().await {
+            let mut prev = Preview::default();
+            prev.add(&collected.to_bytes());
+            prev.finish(&mut r.request);
+        }
+        if m.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(m.delay_ms.min(30_000))).await;
+        }
+        let ct = if m.content_type.trim().is_empty() {
+            "application/json; charset=utf-8".to_string()
+        } else {
+            m.content_type.clone()
+        };
+        let mut resp_headers = vec![("content-type".into(), ct)];
+        apply_header_overrides(&mut resp_headers, &m.headers);
+        let status = if m.status == 0 { 200 } else { m.status };
+        let body_bytes = Bytes::from(m.body.clone());
+        let label = if m.name.is_empty() {
+            m.domain.clone()
+        } else {
+            m.name.clone()
+        };
+        r.row.status = status;
+        r.row.protocol = "MOCK".into();
+        r.row.ms = start.elapsed().as_millis() as u64;
+        r.row.size = body_bytes.len() as u64;
+        r.row.modified = format!("Mock · {label}");
+        r.row.note = format!("模拟响应 · {label}");
+        r.response = Part {
+            headers: resp_headers.clone(),
+            text: m.body,
+            truncated: false,
+            bytes: body_bytes.len() as u64,
+        };
+        if enabled {
+            c.db.record(r);
+        }
+        return full_response(status, build_headers_map(&resp_headers, true), body_bytes);
     }
+
+    // 2. Request phase (with optional request breakpoint)
+    let mut req_headers_map = clean(p.headers);
+    let mut builder = c.client.request(p.method.clone(), &url);
+    let input = Arc::new(Mutex::new(Preview::default()));
+    let mut req_modified = false;
+
+    if let Some(bp) = req_break {
+        let raw_req_bytes = body
+            .collect()
+            .await
+            .map(|c| c.to_bytes())
+            .unwrap_or_default();
+        let mut req_prev = Preview::default();
+        req_prev.add(&raw_req_bytes);
+        req_prev.finish(&mut r.request);
+
+        let timeout_secs = bp.effective_timeout();
+        let break_id = format!("req-{}-{}", now(), r.row.ts % 1000);
+        let created = now();
+        let rx = c.db.register_break(PendingBreak {
+            id: break_id.clone(),
+            rule_name: if bp.name.is_empty() {
+                bp.domain.clone()
+            } else {
+                bp.name.clone()
+            },
+            phase: "request".into(),
+            method: method_str.clone(),
+            url: url.clone(),
+            status: 0,
+            headers: r.request.headers.clone(),
+            body: r.request.text.clone(),
+            created_at: created,
+            deadline_at: created + timeout_secs * 1000,
+        });
+        let mut send_bytes = raw_req_bytes;
+        match timeout(Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(dec)) if dec.action == "abort" => {
+                r.row.status = 502;
+                r.row.ms = start.elapsed().as_millis() as u64;
+                r.row.note = "请求断点已中断".into();
+                r.row.modified = "断点中断".into();
+                if enabled {
+                    c.db.record(r);
+                }
+                return reply(502, "Breakpoint aborted");
+            }
+            Ok(Ok(dec)) if dec.action == "modify" => {
+                if let Some(h) = dec.headers {
+                    r.request.headers = h.clone();
+                    req_headers_map = build_headers_map(&h, true);
+                }
+                if let Some(b) = dec.body {
+                    r.request.text = b.clone();
+                    r.request.bytes = b.len() as u64;
+                    r.request.truncated = false;
+                    send_bytes = Bytes::from(b);
+                }
+                req_modified = true;
+                r.row.modified = "断点修改请求".into();
+            }
+            Err(_) => {
+                c.db.remove_break(&break_id);
+                r.row.note = "请求断点超时，已自动放行".into();
+            }
+            _ => {}
+        }
+        builder = builder.headers(req_headers_map);
+        if !send_bytes.is_empty() {
+            builder = builder.body(send_bytes);
+        }
+    } else {
+        builder = builder.headers(req_headers_map);
+        if !hyper::body::Body::is_end_stream(&body) {
+            let cap = input.clone();
+            builder = builder.body(reqwest::Body::wrap_stream(body.into_data_stream().inspect(
+                move |b| {
+                    if enabled {
+                        if let Ok(b) = b {
+                            cap.lock().unwrap().add(b)
+                        }
+                    }
+                },
+            )))
+        }
+    }
+
     let result = builder.send().await;
-    if enabled {
+    if enabled && !req_modified && r.request.bytes == 0 && r.request.text.is_empty() {
         input.lock().unwrap().finish(&mut r.request)
     }
     let res = match result {
@@ -468,6 +644,128 @@ async fn forward(req: Request<Incoming>, c: Context, url: String) -> Response<Ou
     r.row.status = res.status().as_u16();
     r.row.protocol = format!("{:?}", res.version());
     r.response.headers = headers(res.headers());
+
+    // 3. Response rewrite or response breakpoint path (buffers response & preserves original)
+    if rewrite_rule.is_some() || res_break.is_some() {
+        let orig_headers_map = clean(res.headers().clone());
+        let orig_bytes = res.bytes().await.unwrap_or_default();
+        let mut orig_part = Part {
+            headers: r.response.headers.clone(),
+            ..Default::default()
+        };
+        let mut prev = Preview::default();
+        prev.add(&orig_bytes);
+        prev.finish(&mut orig_part);
+
+        let mut final_status = r.row.status;
+        let mut final_headers = orig_part.headers.clone();
+        let mut final_body = orig_part.text.clone();
+        let mut modified_by = String::new();
+
+        if let Some(rw) = rewrite_rule {
+            if rw.status > 0 {
+                final_status = rw.status;
+            }
+            apply_header_overrides(&mut final_headers, &rw.headers);
+            if !rw.body.is_empty() {
+                final_body = rw.body.clone();
+            }
+            let label = if rw.name.is_empty() {
+                rw.domain.clone()
+            } else {
+                rw.name.clone()
+            };
+            modified_by = format!("改写 · {label}");
+        }
+
+        if let Some(bp) = res_break {
+            let timeout_secs = bp.effective_timeout();
+            let break_id = format!("res-{}-{}", now(), r.row.ts % 1000);
+            let created = now();
+            let rx = c.db.register_break(PendingBreak {
+                id: break_id.clone(),
+                rule_name: if bp.name.is_empty() {
+                    bp.domain.clone()
+                } else {
+                    bp.name.clone()
+                },
+                phase: "response".into(),
+                method: method_str,
+                url,
+                status: final_status,
+                headers: final_headers.clone(),
+                body: final_body.clone(),
+                created_at: created,
+                deadline_at: created + timeout_secs * 1000,
+            });
+            match timeout(Duration::from_secs(timeout_secs), rx).await {
+                Ok(Ok(dec)) if dec.action == "abort" => {
+                    r.row.status = 502;
+                    r.row.ms = start.elapsed().as_millis() as u64;
+                    r.row.note = "响应断点已中断".into();
+                    r.row.modified = "断点中断".into();
+                    r.original = Some(Box::new(orig_part));
+                    if enabled {
+                        c.db.record(r);
+                    }
+                    return reply(502, "Breakpoint aborted");
+                }
+                Ok(Ok(dec)) if dec.action == "modify" => {
+                    if let Some(st) = dec.status.filter(|&s| s >= 100 && s < 600) {
+                        final_status = st;
+                    }
+                    if let Some(h) = dec.headers {
+                        final_headers = h;
+                    }
+                    if let Some(b) = dec.body {
+                        final_body = b;
+                    }
+                    modified_by = "断点修改响应".into();
+                }
+                Err(_) => {
+                    c.db.remove_break(&break_id);
+                    r.row.note = "响应断点超时，已自动放行".into();
+                }
+                _ => {}
+            }
+        }
+
+        r.row.ms = start.elapsed().as_millis() as u64;
+        if !modified_by.is_empty() {
+            let out_bytes = Bytes::from(final_body.clone());
+            r.row.status = final_status;
+            r.row.size = out_bytes.len() as u64;
+            r.row.modified = modified_by.clone();
+            if r.row.note.is_empty() {
+                r.row.note = modified_by;
+            }
+            r.original = Some(Box::new(orig_part));
+            r.response = Part {
+                headers: final_headers.clone(),
+                text: final_body,
+                truncated: false,
+                bytes: out_bytes.len() as u64,
+            };
+            if enabled {
+                c.db.record(r);
+            }
+            return full_response(
+                final_status,
+                build_headers_map(&final_headers, true),
+                out_bytes,
+            );
+        } else {
+            let orig_status = r.row.status;
+            r.row.size = orig_bytes.len() as u64;
+            r.response = orig_part;
+            if enabled {
+                c.db.record(r);
+            }
+            return full_response(orig_status, orig_headers_map, orig_bytes);
+        }
+    }
+
+    // 4. Default streaming fast-path
     let mut out = Response::builder().status(res.status());
     *out.headers_mut().unwrap() = clean(res.headers().clone());
     let mut cap = Capture {

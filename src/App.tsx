@@ -84,6 +84,13 @@ import {
   harEntry,
 } from "./traffic";
 import { diffHeaders, diffJsonText, formatDiffValue } from "./diff";
+import {
+  BreakpointPanel,
+  RulesEditor,
+  emptyRuleset,
+  type PendingBreak,
+  type Ruleset,
+} from "./RulesModal";
 import skin from "./App.module.css";
 import logo from "../logo.svg";
 
@@ -146,6 +153,8 @@ type Runtime = {
   warning: string;
   tls: TlsConfig;
   cert: CertState;
+  pending_breaks?: PendingBreak[];
+  rules_active?: number;
 };
 type Instance = { index: number; name: string; port: number; android: string };
 type Rule = {
@@ -463,7 +472,9 @@ export default function App() {
     [filterName, setFilterName] = state(""),
     [compareBase, setCompareBase] = state<Entry | null>(null),
     [comparePair, setComparePair] = state<[Entry, Entry] | null>(null),
-    [diffTab, setDiffTab] = state(0);
+    [diffTab, setDiffTab] = state(0),
+    [ruleset, setRuleset] = state<Ruleset>(emptyRuleset),
+    [canRollback, setCanRollback] = state(false);
   const [rate, setRate] = state<number[]>([]),
     box = ref<HTMLDivElement>(null),
     input = ref<HTMLInputElement>(null),
@@ -582,7 +593,7 @@ export default function App() {
       if (live.current) {
         status().catch(() => {});
       }
-    }, 8000);
+    }, 2000);
     sync();
     return () => {
       quit = true;
@@ -1088,6 +1099,62 @@ export default function App() {
     setDiffTab(0);
     open("请求对比");
   }
+  function openRules() {
+    task(async () => {
+      const res = await invoke<{ ruleset: Ruleset; can_rollback: boolean }>(
+        "get_rules",
+      );
+      setRuleset(res.ruleset);
+      setCanRollback(res.can_rollback);
+      open("规则");
+    });
+  }
+  function saveRuleset() {
+    task(async () => {
+      const res = await invoke<{ ruleset: Ruleset; can_rollback: boolean }>(
+        "save_rules",
+        { ruleset },
+      );
+      setRuleset(res.ruleset);
+      setCanRollback(res.can_rollback);
+      await status();
+      open("");
+      alertUser("规则集已保存并应用到新请求");
+    });
+  }
+  function rollbackRuleset() {
+    task(async () => {
+      const res = await invoke<{ ruleset: Ruleset; can_rollback: boolean }>(
+        "rollback_rules",
+      );
+      setRuleset(res.ruleset);
+      setCanRollback(res.can_rollback);
+      await status();
+      alertUser("已回滚到上一版规则集");
+    });
+  }
+  function resolveBreak(
+    id: string,
+    decision: {
+      action: "continue" | "modify" | "abort";
+      status?: number;
+      headers?: Pair[];
+      body?: string;
+    },
+  ) {
+    task(async () => {
+      await invoke("resolve_break", { id, decision });
+      const s = await status();
+      if (!s.pending_breaks?.length) open("");
+      alertUser(
+        decision.action === "modify"
+          ? "已应用修改并放行"
+          : decision.action === "abort"
+            ? "已中断请求"
+            : "已原样放行",
+      );
+    });
+  }
   const [prepared, prepare] = state<ReturnType<typeof harEntry>[]>([]);
   const [preview, page] = state(0);
   effect(() => {
@@ -1123,7 +1190,7 @@ export default function App() {
           text: JSON.stringify({
             log: {
               version: "1.2",
-              creator: { name: "FlowLens", version: "0.2.0" },
+              creator: { name: "FlowLens", version: "0.3.0" },
               entries: prepared,
             },
           }),
@@ -1240,15 +1307,16 @@ export default function App() {
             <Send />
             请求重放
           </button>
-          <button
-            onClick={() => {
-              editRule(JSON.parse(localStorage.rule || "null") || fallbackRule);
-              open("规则");
-            }}
-          >
+          <button onClick={openRules}>
             <Workflow />
-            规则
+            规则{(rt.rules_active || 0) > 0 ? ` (${rt.rules_active})` : ""}
           </button>
+          {(rt.pending_breaks?.length || 0) > 0 && (
+            <button className="primary" onClick={() => open("断点拦截")}>
+              <CircleAlert />
+              断点命中 ({rt.pending_breaks!.length})
+            </button>
+          )}
           <button onClick={history}>
             <History />
             历史记录
@@ -1705,7 +1773,35 @@ export default function App() {
                 </span>
                 <span>{new Date(current.ts).toLocaleTimeString()}</span>
               </div>
-              {current.note && <div className={skin.end}>{current.note}</div>}
+              {current.modified && (
+                <div className="alert warning">
+                  <span>
+                    <b>已修改响应</b> · {current.modified}
+                  </span>
+                  {show.original && (
+                    <button
+                      className="border"
+                      onClick={() => {
+                        const origEntry: Entry = {
+                          ...detail!,
+                          row: {
+                            ...detail!.row,
+                            source: detail!.row.source + " · 原始",
+                          },
+                          response: detail!.original!,
+                        };
+                        openCompare(origEntry, detail!);
+                      }}
+                    >
+                      <GitCompareArrows />
+                      对比原始内容
+                    </button>
+                  )}
+                </div>
+              )}
+              {current.note && !current.modified && (
+                <div className={skin.end}>{current.note}</div>
+              )}
               {current.method !== "CONNECT" ? (
                 <div className="duo">
                   {[false, true].map((res) => (
@@ -1889,7 +1985,7 @@ export default function App() {
         <span className="sep" />
         <button onClick={openSettings}>
           {update?.has_update && <span className={skin.inlineDot} />}
-          FlowLens 0.2.0{update?.has_update ? " · 有更新" : ""}
+          FlowLens 0.3.0{update?.has_update ? " · 有更新" : ""}
         </button>
       </footer>
       {note && !dialog && <div id="toast">{note}</div>}
@@ -1899,7 +1995,13 @@ export default function App() {
           title={dialog}
           close={close}
           error={busy ? "处理中，请稍候…" : error}
-          wide={["查看内容", "请求重放", "请求对比"].includes(dialog)}
+          wide={[
+            "查看内容",
+            "请求重放",
+            "请求对比",
+            "规则",
+            "断点拦截",
+          ].includes(dialog)}
         >
           {dialog === "接入设备" && (
             <>
@@ -2326,7 +2428,7 @@ export default function App() {
                 <span>
                   <b>
                     {update?.has_update && <span className={skin.inlineDot} />}
-                    FlowLens v{update?.current_version || "0.2.0"}
+                    FlowLens v{update?.current_version || "0.3.0"}
                     {update?.current_commit &&
                     update.current_commit !== "unknown"
                       ? ` · ${update.current_commit}`
@@ -2416,35 +2518,26 @@ export default function App() {
             </>
           )}
           {dialog === "规则" && (
-            <>
-              <p>
-                对新记录的 JSON 响应执行判断，原 HTTP
-                状态保持不变。清空域名即可停用。
-              </p>
-              {(
-                [
-                  ["domain", "域名（不含端口）"],
-                  ["path", "路径前缀"],
-                  ["field", "判断字段，例如 data.success"],
-                  ["equals", "失败时的值"],
-                  ["message", "错误说明字段"],
-                ] as const
-              ).map(([k, label]) => (
-                <label key={k}>
-                  {label}
-                  <input
-                    value={rule[k]}
-                    onChange={(e) => edit(k, e.target.value)}
-                  />
-                </label>
-              ))}
-              <div className="action">
-                <button className="primary" onClick={configure}>
-                  保存规则
-                </button>
-              </div>
-            </>
+            <RulesEditor
+              ruleset={ruleset}
+              onChange={setRuleset}
+              list={list}
+              canRollback={canRollback}
+              busy={busy}
+              onSave={saveRuleset}
+              onRollback={rollbackRuleset}
+            />
           )}
+          {dialog === "断点拦截" &&
+            (rt.pending_breaks?.length ? (
+              <BreakpointPanel
+                item={rt.pending_breaks[0]}
+                busy={busy}
+                onResolve={resolveBreak}
+              />
+            ) : (
+              <div className="empty">当前没有等待处理的断点</div>
+            ))}
           {dialog === "筛选" && (
             <>
               <label>请求方法</label>

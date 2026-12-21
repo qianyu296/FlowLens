@@ -18,11 +18,13 @@ export interface Row {
   note: string;
   star: boolean;
   business: string;
+  modified?: string;
 }
 export interface Entry {
   row: Row;
   request: Part;
   response: Part;
+  original?: Part | null;
 }
 const part = (): Part => ({
   headers: [],
@@ -147,6 +149,7 @@ export const masked = (r: Entry): Entry => ({
   row: { ...r.row, url: safeUrl(r.row.url) },
   request: maskedPart(r.request),
   response: maskedPart(r.response),
+  original: r.original ? maskedPart(r.original) : undefined,
 });
 export function curl(input: Entry) {
   const r = masked(input);

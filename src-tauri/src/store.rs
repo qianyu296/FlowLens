@@ -41,12 +41,15 @@ pub struct Row {
     pub note: String,
     pub star: bool,
     pub business: String,
+    pub modified: String,
 }
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct Record {
     pub row: Row,
     pub request: Part,
     pub response: Part,
+    pub original: Option<Box<Part>>,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -191,11 +194,257 @@ impl TlsConfig {
         std::fs::write(dir.join("tls-config.json"), data).map_err(err)
     }
 }
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct BusinessRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub domain: String,
+    pub path: String,
+    pub field: String,
+    pub equals: String,
+    pub message: String,
+}
+impl BusinessRule {
+    pub fn check(&self, rec: &Record) -> Option<String> {
+        if !self.enabled || self.domain.is_empty() || self.field.is_empty() {
+            return None;
+        }
+        let u = reqwest::Url::parse(&rec.row.url).ok()?;
+        let host = u.host_str()?;
+        if !TlsConfig::host_matches(&self.domain, host)
+            || (!self.path.is_empty() && !u.path().starts_with(&self.path))
+        {
+            return None;
+        }
+        let obj: serde_json::Value = serde_json::from_str(&rec.response.text).ok()?;
+        let get = |k: &str| {
+            k.trim_start_matches("$.")
+                .split('.')
+                .try_fold(&obj, |v, s| v.get(s))
+        };
+        let val = get(&self.field)?;
+        if val
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| val.to_string())
+            != self.equals
+        {
+            return None;
+        }
+        let msg = get(&self.message)
+            .and_then(|v| v.as_str())
+            .filter(|m| !m.is_empty())
+            .unwrap_or(if self.name.is_empty() {
+                "业务失败"
+            } else {
+                self.name.as_str()
+            });
+        Some(msg.chars().take(160).collect())
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct MockRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    /// "mock" | "rewrite"
+    pub kind: String,
+    pub domain: String,
+    pub path: String,
+    pub method: String,
+    pub status: u16,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub delay_ms: u64,
+}
+impl MockRule {
+    pub fn matches(&self, host: &str, path: &str, method: &str) -> bool {
+        if !self.enabled || self.domain.is_empty() {
+            return false;
+        }
+        if !self.method.is_empty() && !self.method.eq_ignore_ascii_case(method) {
+            return false;
+        }
+        TlsConfig::host_matches(&self.domain, host)
+            && (self.path.is_empty() || path.starts_with(&self.path))
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct BreakpointRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub domain: String,
+    pub path: String,
+    pub method: String,
+    /// "request" | "response" | "both"
+    pub phase: String,
+    pub timeout_secs: u64,
+}
+impl BreakpointRule {
+    pub fn matches(&self, host: &str, path: &str, method: &str, phase: &str) -> bool {
+        if !self.enabled || self.domain.is_empty() {
+            return false;
+        }
+        let phase_ok = self.phase == "both" || self.phase.eq_ignore_ascii_case(phase);
+        if !phase_ok {
+            return false;
+        }
+        if !self.method.is_empty() && !self.method.eq_ignore_ascii_case(method) {
+            return false;
+        }
+        TlsConfig::host_matches(&self.domain, host)
+            && (self.path.is_empty() || path.starts_with(&self.path))
+    }
+    pub fn effective_timeout(&self) -> u64 {
+        let t = if self.timeout_secs == 0 {
+            30
+        } else {
+            self.timeout_secs
+        };
+        t.clamp(5, 120)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct Ruleset {
+    pub business: Vec<BusinessRule>,
+    pub mocks: Vec<MockRule>,
+    pub breakpoints: Vec<BreakpointRule>,
+}
+impl Ruleset {
+    pub fn normalized(mut self) -> Res<Self> {
+        for r in &mut self.business {
+            r.domain = r.domain.trim().to_ascii_lowercase();
+            if !r.domain.is_empty() && !TlsConfig::valid_pattern(&r.domain) {
+                return Err(format!("业务规则域名格式无效：{}", r.domain));
+            }
+        }
+        for m in &mut self.mocks {
+            m.domain = m.domain.trim().to_ascii_lowercase();
+            m.method = m.method.trim().to_ascii_uppercase();
+            if !matches!(m.kind.as_str(), "mock" | "rewrite") {
+                m.kind = "mock".into();
+            }
+            if m.kind == "mock" && m.status == 0 {
+                m.status = 200;
+            }
+            m.delay_ms = m.delay_ms.min(30_000);
+            if !m.domain.is_empty() && !TlsConfig::valid_pattern(&m.domain) {
+                return Err(format!("模拟/改写规则域名格式无效：{}", m.domain));
+            }
+        }
+        for b in &mut self.breakpoints {
+            b.domain = b.domain.trim().to_ascii_lowercase();
+            b.method = b.method.trim().to_ascii_uppercase();
+            if !matches!(b.phase.as_str(), "request" | "response" | "both") {
+                b.phase = "response".into();
+            }
+            b.timeout_secs = b.effective_timeout();
+            if !b.domain.is_empty() && !TlsConfig::valid_pattern(&b.domain) {
+                return Err(format!("断点规则域名格式无效：{}", b.domain));
+            }
+        }
+        Ok(self)
+    }
+
+    pub fn check_business(&self, rec: &Record) -> Option<String> {
+        for r in &self.business {
+            if let Some(msg) = r.check(rec) {
+                return Some(msg);
+            }
+        }
+        None
+    }
+
+    pub fn find_mock(&self, host: &str, path: &str, method: &str, kind: &str) -> Option<MockRule> {
+        self.mocks
+            .iter()
+            .find(|m| m.kind == kind && m.matches(host, path, method))
+            .cloned()
+    }
+
+    pub fn find_breakpoint(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        phase: &str,
+    ) -> Option<BreakpointRule> {
+        self.breakpoints
+            .iter()
+            .find(|b| b.matches(host, path, method, phase))
+            .cloned()
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join("rules.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .and_then(|r| r.normalized().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> Res<()> {
+        let data = serde_json::to_string_pretty(self).map_err(err)?;
+        std::fs::write(dir.join("rules.json"), data).map_err(err)
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct PendingBreak {
+    pub id: String,
+    pub rule_name: String,
+    pub phase: String,
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub created_at: u64,
+    pub deadline_at: u64,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct BreakDecision {
+    pub action: String,
+    pub status: Option<u16>,
+    pub headers: Option<Vec<(String, String)>>,
+    pub body: Option<String>,
+}
+impl Default for BreakDecision {
+    fn default() -> Self {
+        Self {
+            action: "continue".into(),
+            status: None,
+            headers: None,
+            body: None,
+        }
+    }
+}
+
 pub struct Store {
     db: Mutex<Connection>,
     pub paused: AtomicBool,
     pub paused_sources: RwLock<std::collections::HashSet<String>>,
     pub rule: RwLock<Rule>,
+    pub ruleset: RwLock<Ruleset>,
+    pub prev_ruleset: RwLock<Option<Ruleset>>,
+    pub breaks: Mutex<
+        std::collections::HashMap<
+            String,
+            (PendingBreak, tokio::sync::oneshot::Sender<BreakDecision>),
+        >,
+    >,
     pub tls: RwLock<TlsConfig>,
     pub error: Mutex<String>,
     pub ca: RwLock<Option<crate::tls::Ca>>,
@@ -215,6 +464,9 @@ impl Store {
             paused: AtomicBool::new(false),
             paused_sources: Default::default(),
             rule: Default::default(),
+            ruleset: Default::default(),
+            prev_ruleset: Default::default(),
+            breaks: Default::default(),
             tls: Default::default(),
             ca: Default::default(),
             error: Default::default(),
@@ -239,8 +491,50 @@ impl Store {
         v.sort();
         v
     }
+    pub fn register_break(
+        &self,
+        item: PendingBreak,
+    ) -> tokio::sync::oneshot::Receiver<BreakDecision> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.breaks.lock().unwrap().insert(item.id.clone(), (item, tx));
+        rx
+    }
+    pub fn resolve_break(&self, id: &str, decision: BreakDecision) -> bool {
+        if let Some((_, tx)) = self.breaks.lock().unwrap().remove(id) {
+            let _ = tx.send(decision);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn remove_break(&self, id: &str) {
+        self.breaks.lock().unwrap().remove(id);
+    }
+    pub fn pending_breaks(&self) -> Vec<PendingBreak> {
+        let mut list: Vec<PendingBreak> = self
+            .breaks
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(p, _)| p.clone())
+            .collect();
+        list.sort_by_key(|b| b.created_at);
+        list
+    }
+    pub fn release_all_breaks(&self) {
+        let mut map = self.breaks.lock().unwrap();
+        for (_, (_, tx)) in map.drain() {
+            let _ = tx.send(BreakDecision::default());
+        }
+    }
     pub fn push(&self, mut r: Record) -> Res<i64> {
-        r.row.business = self.rule.read().unwrap().check(&r).unwrap_or_default();
+        let biz = self
+            .ruleset
+            .read()
+            .unwrap()
+            .check_business(&r)
+            .or_else(|| self.rule.read().unwrap().check(&r));
+        r.row.business = biz.unwrap_or_default();
         let db = self.db.lock().unwrap();
         db.execute(
             "INSERT INTO live(summary,body) VALUES(?1,?2)",
