@@ -11,7 +11,7 @@ use std::{
     convert::Infallible,
     io::Read,
     net::{IpAddr, SocketAddr},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -32,6 +32,7 @@ impl Drop for Server {
 }
 #[derive(Clone)]
 struct Context {
+    source_key: String,
     source: String,
     addr: SocketAddr,
     db: Arc<Store>,
@@ -48,14 +49,16 @@ fn client() -> Res<reqwest::Client> {
 }
 pub async fn listen(
     addr: SocketAddr,
+    source_key: String,
     source: String,
     allowed: Option<IpAddr>,
     db: Arc<Store>,
 ) -> Res<Server> {
-    listen_with(addr, source, allowed, db, client()?).await
+    listen_with(addr, source_key, source, allowed, db, client()?).await
 }
 async fn listen_with(
     addr: SocketAddr,
+    source_key: String,
     source: String,
     allowed: Option<IpAddr>,
     db: Arc<Store>,
@@ -80,6 +83,7 @@ async fn listen_with(
     let token = CancellationToken::new();
     let ctx = Context {
         db,
+        source_key,
         source,
         addr,
         client,
@@ -224,7 +228,7 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
                     Err(_) => {
                         rec.row.note = "TLS 握手超时，客户端未完成连接".into();
                         rec.row.ms = start.elapsed().as_millis() as u64;
-                        if !c.db.paused.load(Ordering::Relaxed) {
+                        if !c.db.is_paused(&c.source_key) {
                             c.db.record(rec)
                         }
                         return;
@@ -242,7 +246,7 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
                             format!("TLS 握手失败 · {msg}")
                         };
                         rec.row.ms = start.elapsed().as_millis() as u64;
-                        if !c.db.paused.load(Ordering::Relaxed) {
+                        if !c.db.is_paused(&c.source_key) {
                             c.db.record(rec)
                         }
                         return;
@@ -286,7 +290,7 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
             "无法连接目标主机"
         }
         .into();
-        if !c.db.paused.load(Ordering::Relaxed) {
+        if !c.db.is_paused(&c.source_key) {
             c.db.record(rec)
         }
         let Ok(Ok(mut dst)) = result else {
@@ -417,7 +421,7 @@ impl Drop for Capture {
 }
 async fn forward(req: Request<Incoming>, c: Context, url: String) -> Response<Out> {
     let start = Instant::now();
-    let enabled = !c.db.paused.load(Ordering::Relaxed);
+    let enabled = !c.db.is_paused(&c.source_key);
     let (p, body) = req.into_parts();
     let mut r = Record::default();
     r.row = Row {
@@ -589,6 +593,7 @@ async fn scoped_tls_and_passthrough() {
         .unwrap();
     let server = listen_with(
         "127.0.0.1:0".parse().unwrap(),
+        "test".into(),
         "测试".into(),
         None,
         db.clone(),

@@ -4,13 +4,14 @@ async fn capture_roundtrip() {
     let db = store::Store::new(":memory:").unwrap();
     let srv = proxy::listen(
         "127.0.0.1:0".parse().unwrap(),
+        "local".into(),
         "本机".into(),
         None,
         db.clone(),
     )
     .await
     .unwrap();
-    assert!(proxy::listen(srv.addr, "冲突".into(), None, db.clone())
+    assert!(proxy::listen(srv.addr, "local".into(), "冲突".into(), None, db.clone())
         .await
         .is_err());
     let up = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -98,6 +99,9 @@ fn mumu_info_and_ownership() {
     assert!(devices::owns("127.0.0.1:8866", 8866));
     assert!(devices::owns("http=127.0.0.1:8866;https=127.0.0.1:8866", 8866));
     assert!(!devices::owns("http=127.0.0.1:8866;https=127.0.0.1:7890", 8866));
+    assert!(devices::valid("lan1"));
+    assert!(devices::valid("lan2"));
+    assert!(!devices::valid("lanx"));
 }
 
 #[tokio::test]
@@ -107,7 +111,7 @@ async fn independent_sources() {
     let url = format!("http://{}/same", origin.local_addr().unwrap());
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (mut s, _) = origin.accept().await.unwrap();
             let mut b = [0; 2048];
             let _ = s.read(&mut b).await;
@@ -116,12 +120,13 @@ async fn independent_sources() {
                 .unwrap();
         }
     });
-    let visit = |name: &str| {
+    let visit = |key: &str, name: &str| {
+        let key = key.to_owned();
         let label = name.to_owned();
         let db = db.clone();
         let url = url.clone();
         async move {
-            let srv = proxy::listen("127.0.0.1:0".parse().unwrap(), label, None, db)
+            let srv = proxy::listen("127.0.0.1:0".parse().unwrap(), key, label, None, db)
                 .await
                 .unwrap();
             let c = reqwest::Client::builder()
@@ -134,7 +139,7 @@ async fn independent_sources() {
             );
         }
     };
-    tokio::join!(visit("MuMu 1"), visit("MuMu 2"));
+    tokio::join!(visit("mu1", "MuMu 1"), visit("mu2", "MuMu 2"));
     let rows = db.list(0).unwrap();
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].source, rows[1].source);
@@ -142,6 +147,12 @@ async fn independent_sources() {
         db.search("hello".into(), rows[0].id, rows[1].id).unwrap(),
         vec![rows[1].id]
     );
+    // Pause only mu1: mu2 must still record while mu1 is skipped.
+    db.pause_source("mu1", true);
+    tokio::join!(visit("mu1", "MuMu 1"), visit("mu2", "MuMu 2"));
+    let rows_after = db.list(0).unwrap();
+    assert_eq!(rows_after.len(), 3);
+    assert_eq!(rows_after[2].source, "MuMu 2");
 }
 
 #[test]

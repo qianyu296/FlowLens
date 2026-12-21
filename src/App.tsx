@@ -61,6 +61,10 @@ import {
   Network,
   Eye,
   EyeOff,
+  GitCompareArrows,
+  Pencil,
+  Bookmark,
+  ArrowLeftRight,
 } from "lucide-react";
 import {
   type Entry,
@@ -78,6 +82,7 @@ import {
   fromHar,
   harEntry,
 } from "./traffic";
+import { diffHeaders, diffJsonText, formatDiffValue } from "./diff";
 import skin from "./App.module.css";
 import logo from "../logo.svg";
 
@@ -113,11 +118,22 @@ type ActiveDevice = {
   reason?: string;
   checked_at?: number;
 };
+type SavedFilter = {
+  id: number;
+  name: string;
+  source: string;
+  host: string;
+  mode: string;
+  method: string;
+  q: string;
+  sort: boolean;
+};
 type Runtime = {
   active: Record<string, ActiveDevice>;
   pending: string[];
   pending_items?: PendingItem[];
   paused: boolean;
+  paused_sources?: string[];
   ip: string;
   warning: string;
   tls: TlsConfig;
@@ -411,7 +427,28 @@ export default function App() {
     [limit, setLimit] = state(Number(localStorage.limit) || 1000),
     [update, setUpdate] = state<UpdateInfo | null>(null),
     [checkingUpdate, setCheckingUpdate] = state(false),
-    [closeToTray, setCloseToTray] = state(localStorage.closeToTray === "true");
+    [closeToTray, setCloseToTray] = state(localStorage.closeToTray === "true"),
+    [aliases, setAliases] = state<Record<string, string>>(() => {
+      try {
+        return JSON.parse(localStorage.aliases || "{}");
+      } catch {
+        return {};
+      }
+    }),
+    [renaming, setRenaming] = state(""),
+    [renameVal, setRenameVal] = state(""),
+    [lanAlias, setLanAlias] = state(""),
+    [savedFilters, setSavedFilters] = state<SavedFilter[]>(() => {
+      try {
+        return JSON.parse(localStorage.savedFilters || "[]");
+      } catch {
+        return [];
+      }
+    }),
+    [filterName, setFilterName] = state(""),
+    [compareBase, setCompareBase] = state<Entry | null>(null),
+    [comparePair, setComparePair] = state<[Entry, Entry] | null>(null),
+    [diffTab, setDiffTab] = state(0);
   const [rate, setRate] = state<number[]>([]),
     box = ref<HTMLDivElement>(null),
     input = ref<HTMLInputElement>(null),
@@ -941,6 +978,77 @@ export default function App() {
       alertUser(String(e)),
     );
   }
+  const aliasOf = (name: string) => aliases[name] || name;
+  function saveAlias(orig: string, nextVal: string) {
+    const clean = nextVal.trim();
+    const updated = { ...aliases };
+    if (clean && clean !== orig) updated[orig] = clean;
+    else delete updated[orig];
+    setAliases(updated);
+    localStorage.aliases = JSON.stringify(updated);
+    setRenaming("");
+  }
+  function nextLanKey() {
+    let i = 1;
+    while (rt.active["lan" + i]) i++;
+    return "lan" + i;
+  }
+  function toggleSourcePause(key: string) {
+    const isPaused = (rt.paused_sources || []).includes(key);
+    task(async () => {
+      await invoke("pause_source", { key, value: !isPaused });
+      await status();
+      alertUser(
+        isPaused ? "已恢复该来源记录" : "已暂停该来源记录（其他来源不受影响）",
+      );
+    });
+  }
+  function saveCurrentFilter() {
+    const title = filterName.trim();
+    if (!title) {
+      setError("请填写筛选名称");
+      return;
+    }
+    const item: SavedFilter = {
+      id: Date.now(),
+      name: title,
+      source,
+      host,
+      mode,
+      method,
+      q,
+      sort,
+    };
+    const next = [item, ...savedFilters.filter((f) => f.name !== title)].slice(
+      0,
+      20,
+    );
+    setSavedFilters(next);
+    localStorage.savedFilters = JSON.stringify(next);
+    setFilterName("");
+    setError("");
+    alertUser(`已保存筛选「${title}」`);
+  }
+  function applyFilter(f: SavedFilter) {
+    deviceFilter(f.source);
+    domain(f.host);
+    filter(f.mode);
+    setMethod(f.method);
+    query(f.q);
+    sortBy(f.sort);
+    if (dialog === "筛选") open("");
+    alertUser(`已应用筛选「${f.name}」`);
+  }
+  function removeFilter(id: number) {
+    const next = savedFilters.filter((f) => f.id !== id);
+    setSavedFilters(next);
+    localStorage.savedFilters = JSON.stringify(next);
+  }
+  function openCompare(left: Entry, right: Entry) {
+    setComparePair([left, right]);
+    setDiffTab(0);
+    open("请求对比");
+  }
   const [prepared, prepare] = state<ReturnType<typeof harEntry>[]>([]);
   const [preview, page] = state(0);
   effect(() => {
@@ -976,7 +1084,7 @@ export default function App() {
           text: JSON.stringify({
             log: {
               version: "1.2",
-              creator: { name: "FlowLens", version: "0.1.1" },
+              creator: { name: "FlowLens", version: "0.2.0" },
               entries: prepared,
             },
           }),
@@ -1002,33 +1110,44 @@ export default function App() {
       alertUser("已导入 " + entries.length + " 条");
     });
   }
-  const sideButton = (key: string, num: number, isDomain = false) => (
-    <button
-      key={key}
-      className={
-        "side " +
-        (isDomain ? "host " : "") +
-        ((isDomain ? host : source) === key ? "active" : "")
-      }
-      title={key || (isDomain ? "全部域名" : "全部设备")}
-      onClick={() => {
-        if (isDomain) domain(key);
-        else {
-          deviceFilter(key);
-          domain("");
+  const sideButton = (key: string, num: number, isDomain = false) => {
+    const activeEntry = !isDomain
+      ? Object.entries(rt.active).find(([, a]) => a.name === key)
+      : undefined;
+    const isPausedSrc =
+      activeEntry && (rt.paused_sources || []).includes(activeEntry[0]);
+    const label = key
+      ? isDomain
+        ? key
+        : aliasOf(key)
+      : isDomain
+        ? "全部域名"
+        : "全部设备";
+    return (
+      <button
+        key={key}
+        className={
+          "side " +
+          (isDomain ? "host " : "") +
+          ((isDomain ? host : source) === key ? "active" : "")
         }
-      }}
-    >
-      {!key ? <Layers /> : isDomain ? <Globe /> : icon(key)}
-      <span className="grow">
-        {key || (isDomain ? "全部域名" : "全部设备")}
-      </span>
-      {!isDomain && Object.values(rt.active).some((a) => a.name === key) && (
-        <i className="online" />
-      )}
-      <small>{num}</small>
-    </button>
-  );
+        title={key ? (isDomain ? key : `${label} (${key})`) : label}
+        onClick={() => {
+          if (isDomain) domain(key);
+          else {
+            deviceFilter(key);
+            domain("");
+          }
+        }}
+      >
+        {!key ? <Layers /> : isDomain ? <Globe /> : icon(key)}
+        <span className="grow">{label}</span>
+        {activeEntry && !isPausedSrc && <i className="online" />}
+        {isPausedSrc && <small>暂停</small>}
+        <small>{num}</small>
+      </button>
+    );
+  };
   const link = (
     n: number,
     ico: React.ReactNode,
@@ -1044,7 +1163,7 @@ export default function App() {
       <ChevronRight />
     </button>
   );
-  const activeKey = ["local", "", "lan"][tab];
+  const activeKey = tab === 0 ? "local" : tab === 2 ? nextLanKey() : "";
   const stop = (key: string) => (
     <button
       className="border bad"
@@ -1299,6 +1418,21 @@ export default function App() {
               </button>
             )}
           </div>
+          {savedFilters.length > 0 && (
+            <div className={skin.chipBar}>
+              {savedFilters.map((f) => (
+                <button
+                  key={f.id}
+                  className={skin.chip}
+                  title="点击应用已保存筛选"
+                  onClick={() => applyFilter(f)}
+                >
+                  <Bookmark />
+                  {f.name}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="grid labels">
             <span />
             <span>方法</span>
@@ -1397,9 +1531,12 @@ export default function App() {
                           {r.method === "CONNECT" ? r.note : r.host}
                         </span>
                       </div>
-                      <span className="source flex" title={r.source}>
+                      <span
+                        className="source flex"
+                        title={`${aliasOf(r.source)} (${r.source})`}
+                      >
                         {icon(r.source)}
-                        <span className="ellipsis">{r.source}</span>
+                        <span className="ellipsis">{aliasOf(r.source)}</span>
                       </span>
                       <b
                         className={
@@ -1457,6 +1594,37 @@ export default function App() {
                 </Btn>
                 {current.method !== "CONNECT" && (
                   <>
+                    {compareBase && compareBase.row.id !== current.id ? (
+                      <button
+                        className="primary"
+                        onClick={() => openCompare(compareBase, detail!)}
+                      >
+                        <GitCompareArrows />与 #{compareBase.row.id} 对比
+                      </button>
+                    ) : (
+                      <button
+                        className="border"
+                        onClick={() => {
+                          setCompareBase(detail!);
+                          alertUser(
+                            `已将 #${current.id} 设为对比基准，请再点击另一条请求进行对比`,
+                          );
+                        }}
+                      >
+                        <GitCompareArrows />
+                        {compareBase?.row.id === current.id
+                          ? "已设为基准"
+                          : "对比"}
+                      </button>
+                    )}
+                    {compareBase && (
+                      <Btn
+                        label="取消对比基准"
+                        act={() => setCompareBase(null)}
+                      >
+                        <X />
+                      </Btn>
+                    )}
                     <Btn
                       label="复制脱敏 cURL（Bash）"
                       act={() => copy(curl(detail!))}
@@ -1484,9 +1652,12 @@ export default function App() {
                 </Btn>
               </div>
               <div className="meta">
-                <span className="flex">
+                <span
+                  className="flex"
+                  title={`${aliasOf(current.source)} (${current.source})`}
+                >
                   {icon(current.source)}
-                  {current.source}
+                  {aliasOf(current.source)}
                 </span>
                 <span>{current.protocol}</span>
                 <span className="flex">
@@ -1679,7 +1850,7 @@ export default function App() {
         <span className="sep" />
         <button onClick={openSettings}>
           {update?.has_update && <span className={skin.inlineDot} />}
-          FlowLens 0.1.1{update?.has_update ? " · 有更新" : ""}
+          FlowLens 0.2.0{update?.has_update ? " · 有更新" : ""}
         </button>
       </footer>
       {note && !dialog && <div id="toast">{note}</div>}
@@ -1689,7 +1860,7 @@ export default function App() {
           title={dialog}
           close={close}
           error={busy ? "处理中，请稍候…" : error}
-          wide={["查看内容", "请求重放"].includes(dialog)}
+          wide={["查看内容", "请求重放", "请求对比"].includes(dialog)}
         >
           {dialog === "接入设备" && (
             <>
@@ -1715,14 +1886,44 @@ export default function App() {
               )}
               {Object.entries(rt.active).map(([key, d]) => {
                 const disconnected = d.status === "disconnected";
+                const isPausedSrc = (rt.paused_sources || []).includes(key);
                 const activePort = Number(d.addr.split(":").pop()) || 8866;
                 return (
                   <div key={key} className="between emucard">
                     <span>
-                      <b>{d.name}</b> · {d.addr}{" "}
-                      <b className={disconnected ? "bad" : "ok"}>
-                        {disconnected ? "已断开" : "已就绪"}
-                      </b>
+                      {renaming === d.name ? (
+                        <span className="flex">
+                          <input
+                            value={renameVal}
+                            placeholder={d.name}
+                            onChange={(e) => setRenameVal(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter")
+                                saveAlias(d.name, renameVal);
+                              if (e.key === "Escape") setRenaming("");
+                            }}
+                          />
+                          <button
+                            className="primary"
+                            onClick={() => saveAlias(d.name, renameVal)}
+                          >
+                            保存
+                          </button>
+                        </span>
+                      ) : (
+                        <>
+                          <b>{aliasOf(d.name)}</b>
+                          {aliases[d.name] && <small> ({d.name})</small>} ·{" "}
+                          {d.addr}{" "}
+                          <b className={disconnected ? "bad" : "ok"}>
+                            {disconnected
+                              ? "已断开"
+                              : isPausedSrc
+                                ? "已暂停"
+                                : "已就绪"}
+                          </b>
+                        </>
+                      )}
                       <br />
                       <small>
                         {disconnected
@@ -1731,7 +1932,7 @@ export default function App() {
                             ? "系统代理已接管"
                             : key === "local"
                               ? "手动代理监听中"
-                              : key === "lan"
+                              : key.startsWith("lan")
                                 ? "仅允许指定设备"
                                 : "ADB 反向通道已接入"}
                         {d.checked_at
@@ -1740,6 +1941,24 @@ export default function App() {
                       </small>
                     </span>
                     <div className="flex">
+                      <Btn
+                        label="修改设备别名"
+                        cls="icon border"
+                        act={() => {
+                          setRenaming(d.name);
+                          setRenameVal(aliases[d.name] || "");
+                        }}
+                      >
+                        <Pencil />
+                      </Btn>
+                      <button
+                        className="border"
+                        disabled={busy}
+                        onClick={() => toggleSourcePause(key)}
+                      >
+                        {isPausedSrc ? <Play /> : <Pause />}
+                        {isPausedSrc ? "恢复" : "暂停"}
+                      </button>
                       {disconnected && (
                         <button
                           className="primary"
@@ -1764,6 +1983,16 @@ export default function App() {
                       deviceTab(i);
                       setError("");
                       if (i === 1) scan();
+                      if (i === 2) {
+                        const used = new Set(
+                          Object.values(rt.active).map((a) =>
+                            Number(a.addr.split(":").pop()),
+                          ),
+                        );
+                        let p = 8867;
+                        while (used.has(p)) p++;
+                        setPort(String(p));
+                      }
                     }}
                     className={i === tab ? "active" : ""}
                   >
@@ -1807,8 +2036,8 @@ export default function App() {
                     </button>
                   </div>
                 </>
-              ) : rt.active[activeKey] ? (
-                <p>需要更换端口时，请先停止这个来源。</p>
+              ) : tab === 0 && rt.active.local ? (
+                <p>需要更换端口时，请先停止本机来源。</p>
               ) : (
                 <>
                   {tab === 0 ? (
@@ -1820,16 +2049,23 @@ export default function App() {
                   ) : (
                     <>
                       <p>
-                        手机或 POS 的 Wi-Fi 手动代理请填写电脑的局域网地址{" "}
+                        支持同时接入多台手机或
+                        POS（每台使用不同监听端口）。在设备的 Wi-Fi
+                        手动代理填写电脑局域网地址{" "}
                         <b>{rt.ip || "请检查本机网卡"}</b>{" "}
-                        和下方端口。启用后只接受指定设备的
-                        IP，结束时请在设备上关闭手动代理。
+                        和下方端口，结束时请在设备上关闭手动代理。
                       </p>
                       <label>测试设备 IPv4</label>
                       <input
                         value={lan}
                         placeholder="例如 192.168.1.12"
                         onChange={(e) => lanIp(e.target.value)}
+                      />
+                      <label>设备别名（可选）</label>
+                      <input
+                        value={lanAlias}
+                        placeholder="例如 测试机 iPhone / 收银 POS 1"
+                        onChange={(e) => setLanAlias(e.target.value)}
                       />
                     </>
                   )}
@@ -1854,7 +2090,13 @@ export default function App() {
                     <button
                       className="primary"
                       disabled={busy}
-                      onClick={() => manage(activeKey)}
+                      onClick={() => {
+                        if (tab === 2 && lanAlias.trim() && lan.trim()) {
+                          saveAlias(`设备 ${lan.trim()}`, lanAlias.trim());
+                          setLanAlias("");
+                        }
+                        manage(activeKey);
+                      }}
                     >
                       {tab ? "允许此设备" : "启动手动代理"}
                     </button>
@@ -1994,7 +2236,7 @@ export default function App() {
                 <span>
                   <b>
                     {update?.has_update && <span className={skin.inlineDot} />}
-                    FlowLens v{update?.current_version || "0.1.1"}
+                    FlowLens v{update?.current_version || "0.2.0"}
                     {update?.current_commit &&
                     update.current_commit !== "unknown"
                       ? ` · ${update.current_commit}`
@@ -2102,6 +2344,56 @@ export default function App() {
                   </option>
                 ))}
               </select>
+              <h3 style={{ marginTop: 14 }}>保存当前筛选</h3>
+              <div className="flex">
+                <input
+                  value={filterName}
+                  placeholder="例如：订单报错 / 支付慢接口"
+                  onChange={(e) => setFilterName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") saveCurrentFilter();
+                  }}
+                />
+                <button className="primary" onClick={saveCurrentFilter}>
+                  <Bookmark />
+                  保存
+                </button>
+              </div>
+              {savedFilters.length > 0 && (
+                <>
+                  <label>已保存的筛选</label>
+                  {savedFilters.map((f) => (
+                    <div key={f.id} className="kv">
+                      <span>
+                        <b>{f.name}</b>
+                        <br />
+                        <small>
+                          {[
+                            f.source && `设备:${aliasOf(f.source)}`,
+                            f.host && `域名:${f.host}`,
+                            f.mode !== "全部" && f.mode,
+                            f.method && f.method,
+                            f.q && `关键词:${f.q}`,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ") || "全部请求"}
+                        </small>
+                      </span>
+                      <div className="flex">
+                        <button
+                          className="border"
+                          onClick={() => applyFilter(f)}
+                        >
+                          应用
+                        </button>
+                        <Btn label="删除筛选" act={() => removeFilter(f.id)}>
+                          <Trash2 />
+                        </Btn>
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )}
               <div className="action">
                 <button onClick={reset}>重置全部筛选</button>
                 <button className="primary" onClick={close}>
@@ -2110,6 +2402,197 @@ export default function App() {
               </div>
             </>
           )}
+          {dialog === "请求对比" &&
+            comparePair &&
+            (() => {
+              const [leftRaw, rightRaw] = comparePair;
+              const left = reveal ? leftRaw : masked(leftRaw);
+              const right = reveal ? rightRaw : masked(rightRaw);
+              const resJson = diffJsonText(
+                left.response.text,
+                right.response.text,
+              );
+              const reqJson = diffJsonText(
+                left.request.text,
+                right.request.text,
+              );
+              const resHdr = diffHeaders(
+                left.response.headers,
+                right.response.headers,
+              );
+              const reqHdr = diffHeaders(
+                left.request.headers,
+                right.request.headers,
+              );
+              const kindBadge = (k: string) => {
+                if (k === "added")
+                  return (
+                    <span className={`${skin.tag} ${skin.tagAdded}`}>新增</span>
+                  );
+                if (k === "removed")
+                  return (
+                    <span className={`${skin.tag} ${skin.tagRemoved}`}>
+                      删除
+                    </span>
+                  );
+                if (k === "type_changed")
+                  return (
+                    <span className={`${skin.tag} ${skin.tagType}`}>
+                      类型变化
+                    </span>
+                  );
+                return (
+                  <span className={`${skin.tag} ${skin.tagChanged}`}>
+                    值变化
+                  </span>
+                );
+              };
+              const renderJsonDiff = (
+                parsed: ReturnType<typeof diffJsonText>,
+                aText: string,
+                bText: string,
+              ) =>
+                !parsed.isJson ? (
+                  <div className={skin.pair}>
+                    <Code s={aText} />
+                    <Code s={bText} />
+                  </div>
+                ) : parsed.diffs.length === 0 ? (
+                  <div className="empty">JSON 字段与值完全一致</div>
+                ) : (
+                  <div className={skin.diffTable}>
+                    <div className={`${skin.diffRow} ${skin.diffHead}`}>
+                      <span>变化</span>
+                      <span>字段路径</span>
+                      <span>基准 A (#{left.row.id})</span>
+                      <span>对比 B (#{right.row.id})</span>
+                    </div>
+                    {parsed.diffs.map((d, i) => (
+                      <div key={i} className={skin.diffRow}>
+                        <span>{kindBadge(d.kind)}</span>
+                        <span>{d.path}</span>
+                        <span>
+                          {d.kind === "type_changed" && (
+                            <small>[{d.leftType}] </small>
+                          )}
+                          {formatDiffValue(d.left)}
+                        </span>
+                        <span>
+                          {d.kind === "type_changed" && (
+                            <small>[{d.rightType}] </small>
+                          )}
+                          {formatDiffValue(d.right)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              const renderHeaderDiff = (
+                items: ReturnType<typeof diffHeaders>,
+              ) =>
+                items.length === 0 ? (
+                  <div className="empty">请求/响应头完全一致</div>
+                ) : (
+                  <div className={skin.diffTable}>
+                    <div className={`${skin.diffRow} ${skin.diffHead}`}>
+                      <span>变化</span>
+                      <span>Header</span>
+                      <span>基准 A (#{left.row.id})</span>
+                      <span>对比 B (#{right.row.id})</span>
+                    </div>
+                    {items.map((h, i) => (
+                      <div key={i} className={skin.diffRow}>
+                        <span>{kindBadge(h.kind)}</span>
+                        <span>{h.name}</span>
+                        <span>{h.left ?? "—"}</span>
+                        <span>{h.right ?? "—"}</span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              return (
+                <>
+                  <div className={skin.diffMeta}>
+                    <div className={skin.diffCard}>
+                      <div className="between">
+                        <b>
+                          基准 A · #{left.row.id} ({aliasOf(left.row.source)})
+                        </b>
+                        <small>
+                          {left.row.status} · {ms(left.row.ms)} ·{" "}
+                          {bytes(left.response.bytes)}
+                        </small>
+                      </div>
+                      <code title={left.row.url}>
+                        {left.row.method} {left.row.url}
+                      </code>
+                    </div>
+                    <div className={skin.diffCard}>
+                      <div className="between">
+                        <b>
+                          对比 B · #{right.row.id} ({aliasOf(right.row.source)})
+                        </b>
+                        <small>
+                          {right.row.status} · {ms(right.row.ms)} (
+                          {right.row.ms - left.row.ms >= 0 ? "+" : ""}
+                          {right.row.ms - left.row.ms}ms) ·{" "}
+                          {bytes(right.response.bytes)}
+                        </small>
+                      </div>
+                      <code title={right.row.url}>
+                        {right.row.method} {right.row.url}
+                      </code>
+                    </div>
+                  </div>
+                  <div className="between">
+                    <div className="tabs">
+                      {[
+                        `响应差异 (${resJson.isJson ? resJson.diffs.length : "文本"})`,
+                        `请求差异 (${reqJson.isJson ? reqJson.diffs.length : "文本"})`,
+                        `响应头 (${resHdr.length})`,
+                        `请求头 (${reqHdr.length})`,
+                        "响应正文并排",
+                      ].map((label, i) => (
+                        <button
+                          key={i}
+                          className={diffTab === i ? "active" : ""}
+                          onClick={() => setDiffTab(i)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      className="border"
+                      onClick={() => setComparePair([rightRaw, leftRaw])}
+                    >
+                      <ArrowLeftRight />
+                      交换 A / B
+                    </button>
+                  </div>
+                  {diffTab === 0 &&
+                    renderJsonDiff(
+                      resJson,
+                      pretty(left.response.text),
+                      pretty(right.response.text),
+                    )}
+                  {diffTab === 1 &&
+                    renderJsonDiff(
+                      reqJson,
+                      pretty(left.request.text),
+                      pretty(right.request.text),
+                    )}
+                  {diffTab === 2 && renderHeaderDiff(resHdr)}
+                  {diffTab === 3 && renderHeaderDiff(reqHdr)}
+                  {diffTab === 4 && (
+                    <div className={skin.pair}>
+                      <Code s={pretty(left.response.text)} />
+                      <Code s={pretty(right.response.text)} />
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           {dialog === "查看内容" && (
             <>
               <Code s={big} />

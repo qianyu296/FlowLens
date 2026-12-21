@@ -194,6 +194,7 @@ impl TlsConfig {
 pub struct Store {
     db: Mutex<Connection>,
     pub paused: AtomicBool,
+    pub paused_sources: RwLock<std::collections::HashSet<String>>,
     pub rule: RwLock<Rule>,
     pub tls: RwLock<TlsConfig>,
     pub error: Mutex<String>,
@@ -212,6 +213,7 @@ impl Store {
         Ok(Arc::new(Self {
             db: Mutex::new(db),
             paused: AtomicBool::new(false),
+            paused_sources: Default::default(),
             rule: Default::default(),
             tls: Default::default(),
             ca: Default::default(),
@@ -220,6 +222,22 @@ impl Store {
     }
     pub fn pause(&self, v: bool) {
         self.paused.store(v, Ordering::Release)
+    }
+    pub fn pause_source(&self, key: &str, v: bool) {
+        let mut set = self.paused_sources.write().unwrap();
+        if v {
+            set.insert(key.to_string());
+        } else {
+            set.remove(key);
+        }
+    }
+    pub fn is_paused(&self, key: &str) -> bool {
+        self.paused.load(Ordering::Relaxed) || self.paused_sources.read().unwrap().contains(key)
+    }
+    pub fn paused_source_list(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.paused_sources.read().unwrap().iter().cloned().collect();
+        v.sort();
+        v
     }
     pub fn push(&self, mut r: Record) -> Res<i64> {
         r.row.business = self.rule.read().unwrap().check(&r).unwrap_or_default();

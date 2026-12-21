@@ -172,4 +172,93 @@
   margin: 0;
   accent-color: var(--accent);
 }
+.diffMeta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.diffCard {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--rail);
+  min-width: 0;
+}
+.diffCard code {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  margin-top: 4px;
+}
+.diffTable {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  overflow: auto;
+  max-height: 46vh;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.diffRow {
+  display: grid;
+  grid-template-columns: 74px minmax(140px, 1.1fr) 1fr 1fr;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  align-items: start;
+  word-break: break-all;
+}
+.diffRow:last-child {
+  border-bottom: 0;
+}
+.diffHead {
+  background: var(--rail);
+  font-family: inherit;
+  font-weight: 600;
+  color: var(--muted);
+  position: sticky;
+  top: 0;
+}
+.tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+}
+.tagAdded {
+  background: #e6f7ed;
+  color: #157347;
+}
+.tagRemoved {
+  background: var(--pink);
+  color: var(--red);
+}
+.tagChanged {
+  background: var(--amber);
+  color: var(--orange);
+}
+.tagType {
+  background: var(--violet);
+  color: var(--purple);
+}
+.chipBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 12px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.chip {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  background: var(--rail);
+  border-radius: 99px;
+}
+
 

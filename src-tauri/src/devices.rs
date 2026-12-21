@@ -287,6 +287,9 @@ pub fn valid(name: &str) -> bool {
     name == "local"
         || name == "lan"
         || name
+            .strip_prefix("lan")
+            .is_some_and(|v| v.parse::<u32>().is_ok())
+        || name
             .strip_prefix("mu")
             .is_some_and(|v| v.parse::<u32>().is_ok())
 }
@@ -311,7 +314,7 @@ pub fn probe_source(dir: &Path, key_name: &str, local_port: u16, system: bool) -
         }
         return ("ready".into(), String::new());
     }
-    if key_name == "lan" {
+    if key_name == "lan" || key_name.starts_with("lan") {
         return ("ready".into(), String::new());
     }
     if let Some(v) = key_name.strip_prefix("mu") {
@@ -571,6 +574,7 @@ async fn mumu_probe() {
     let before = get_proxy(&addr).unwrap();
     let server = crate::proxy::listen(
         "127.0.0.1:0".parse().unwrap(),
+        "mu0".into(),
         "MuMu".into(),
         None,
         db.clone(),

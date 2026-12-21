@@ -57,6 +57,10 @@ fn pause(app: State<'_, App>, value: bool) {
     app.db.pause(value)
 }
 #[tauri::command]
+fn pause_source(app: State<'_, App>, key: String, value: bool) {
+    app.db.pause_source(&key, value)
+}
+#[tauri::command]
 async fn replay(app: State<'_, App>, record: Record) -> Res<i64> {
     proxy::replay(app.db.clone(), record).await
 }
@@ -150,6 +154,7 @@ async fn state(app: State<'_, App>) -> Res<Value> {
         "pending_items": d.pending_details(),
         "ip": addr,
         "paused": app.db.paused.load(Ordering::Relaxed),
+        "paused_sources": app.db.paused_source_list(),
         "warning": *app.db.error.lock().unwrap(),
         "tls": tls,
         "cert": cert
@@ -175,6 +180,7 @@ async fn device(
     }
     let devices = app.devices.clone();
     if op == "stop" {
+        app.db.pause_source(&key, false);
         return tauri::async_runtime::spawn_blocking(move || devices.lock().unwrap().stop(&key))
             .await
             .map_err(err)?;
@@ -191,7 +197,7 @@ async fn device(
         let d2 = devices.clone();
         let _ = tauri::async_runtime::spawn_blocking(move || d2.lock().unwrap().stop(&k2)).await;
     }
-    let (addr, label, allowed) = if key == "lan" {
+    let (addr, label, allowed) = if key == "lan" || key.starts_with("lan") {
         let allow = ip
             .parse::<Ipv4Addr>()
             .map_err(|_| "请填写手机或 POS 的局域网 IPv4 地址")?;
@@ -211,6 +217,7 @@ async fn device(
     };
     let server = proxy::listen(
         addr.parse().map_err(err)?,
+        key.clone(),
         label.clone(),
         allowed,
         app.db.clone(),
@@ -559,6 +566,7 @@ fn main() {
             search,
             sessions,
             pause,
+            pause_source,
             replay,
             configure,
             cert_op,

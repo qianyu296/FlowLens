@@ -222,8 +222,13 @@ async fn handle(req: Request<Incoming>, c: Ctx) -> Result<Response<Full<Bytes>>,
         (Method::POST, "/v1/pause") => match read_json::<Value>(req).await {
             Ok(v) => {
                 let paused = v.get("paused").and_then(|b| b.as_bool()).unwrap_or(true);
-                c.db.pause(paused);
-                Ok(json!({ "ok": true, "paused": paused }))
+                if let Some(key) = v.get("source").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                    c.db.pause_source(key, paused);
+                    Ok(json!({ "ok": true, "source": key, "paused": paused, "paused_sources": c.db.paused_source_list() }))
+                } else {
+                    c.db.pause(paused);
+                    Ok(json!({ "ok": true, "paused": paused }))
+                }
             }
             Err(e) => Err(e),
         },
@@ -309,6 +314,7 @@ fn handle_status(c: &Ctx) -> Res<Value> {
         "pending_items": pending_items,
         "ip": addr,
         "paused": c.db.paused.load(Ordering::Relaxed),
+        "paused_sources": c.db.paused_source_list(),
         "warning": *c.db.error.lock().unwrap(),
         "tls": *c.db.tls.read().unwrap(),
         "cert": cert_status(&c.db),
@@ -446,7 +452,7 @@ async fn handle_device(c: &Ctx, req: DeviceReq) -> Res<Value> {
     if req.op != "start" {
         return Err("op 仅支持 start、stop、restore".into());
     }
-    let (addr, label, allowed) = if req.key == "lan" {
+    let (addr, label, allowed) = if req.key == "lan" || req.key.starts_with("lan") {
         let allow = req
             .ip
             .parse::<Ipv4Addr>()
@@ -467,6 +473,7 @@ async fn handle_device(c: &Ctx, req: DeviceReq) -> Res<Value> {
     };
     let server = proxy::listen(
         addr.parse().map_err(err)?,
+        req.key.clone(),
         label.clone(),
         allowed,
         c.db.clone(),
