@@ -92,11 +92,110 @@ impl Rule {
         )
     }
 }
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct TlsConfig {
+    pub mode: String,
+    pub include: Vec<String>,
+    pub bypass: Vec<String>,
+}
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".into(),
+            include: vec![],
+            bypass: vec![],
+        }
+    }
+}
+impl TlsConfig {
+    pub fn valid_pattern(s: &str) -> bool {
+        if s.is_empty() || s.len() > 253 {
+            return false;
+        }
+        let body = s.strip_prefix("*.").unwrap_or(s);
+        if body.is_empty()
+            || body.starts_with('.')
+            || body.ends_with('.')
+            || body.contains("..")
+            || body.contains('*')
+        {
+            return false;
+        }
+        body.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == ':')
+    }
+
+    pub fn host_matches(pattern: &str, host: &str) -> bool {
+        let p = pattern.trim().to_ascii_lowercase();
+        let h = host.trim().to_ascii_lowercase();
+        if let Some(suffix) = p.strip_prefix("*.") {
+            h == suffix || (h.len() > suffix.len() && h.ends_with(suffix) && h.as_bytes()[h.len() - suffix.len() - 1] == b'.')
+        } else {
+            p == h
+        }
+    }
+
+    pub fn normalized(mut self) -> Res<Self> {
+        if !matches!(self.mode.as_str(), "off" | "list" | "all") {
+            return Err("HTTPS 解析模式无效".into());
+        }
+        let clean_list = |items: Vec<String>| -> Res<Vec<String>> {
+            let mut out = Vec::new();
+            for raw in items {
+                let s = raw.trim().to_ascii_lowercase();
+                if s.is_empty() {
+                    continue;
+                }
+                if !Self::valid_pattern(&s) {
+                    return Err(format!(
+                        "域名格式无效：{raw}（请填写精确域名如 api.example.com 或通配符 *.example.com）"
+                    ));
+                }
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            Ok(out)
+        };
+        self.include = clean_list(self.include)?;
+        self.bypass = clean_list(self.bypass)?;
+        Ok(self)
+    }
+
+    pub fn should_inspect(&self, host: &str) -> bool {
+        match self.mode.as_str() {
+            "all" => !self.bypass.iter().any(|p| Self::host_matches(p, host)),
+            "list" => {
+                self.include.iter().any(|p| Self::host_matches(p, host))
+                    && !self.bypass.iter().any(|p| Self::host_matches(p, host))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.mode == "all" || (self.mode == "list" && !self.include.is_empty())
+    }
+
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join("tls-config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .and_then(|c| c.normalized().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> Res<()> {
+        let data = serde_json::to_string_pretty(self).map_err(err)?;
+        std::fs::write(dir.join("tls-config.json"), data).map_err(err)
+    }
+}
 pub struct Store {
     db: Mutex<Connection>,
     pub paused: AtomicBool,
     pub rule: RwLock<Rule>,
-    pub tls: RwLock<Vec<String>>,
+    pub tls: RwLock<TlsConfig>,
     pub error: Mutex<String>,
     pub ca: RwLock<Option<crate::tls::Ca>>,
 }

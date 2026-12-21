@@ -82,13 +82,25 @@ import skin from "./App.module.css";
 import logo from "../logo.svg";
 
 const Editor = lazy(() => import("./Editor"));
+type TlsMode = "off" | "list" | "all";
+type TlsConfig = {
+  mode: TlsMode;
+  include: string[];
+  bypass: string[];
+};
+type CertState = {
+  ready: boolean;
+  installed: boolean;
+  fingerprint: string;
+};
 type Runtime = {
   active: Record<string, { name: string; addr: string; system: boolean }>;
   pending: string[];
   paused: boolean;
   ip: string;
   warning: string;
-  domains: string[];
+  tls: TlsConfig;
+  cert: CertState;
 };
 type Instance = { index: number; name: string; port: number; android: string };
 type Rule = {
@@ -341,7 +353,8 @@ export default function App() {
     paused: false,
     ip: "",
     warning: "",
-    domains: [],
+    tls: { mode: "off", include: [], bypass: [] },
+    cert: { ready: false, installed: false, fingerprint: "" },
   });
   const [list, setList] = state<View[]>([]),
     [chosen, select] = state(0),
@@ -371,7 +384,9 @@ export default function App() {
     [rule, editRule] = state<Rule>(
       () => JSON.parse(localStorage.rule || "null") || fallbackRule,
     ),
-    [domains, editDomains] = state(""),
+    [tlsMode, setTlsMode] = state<TlsMode>("off"),
+    [includeText, setIncludeText] = state(""),
+    [bypassText, setBypassText] = state(""),
     [limit, setLimit] = state(Number(localStorage.limit) || 1000);
   const [rate, setRate] = state<number[]>([]),
     box = ref<HTMLDivElement>(null),
@@ -473,8 +488,10 @@ export default function App() {
     }
     status()
       .then((s) => {
-        editDomains(s.domains.join("\n"));
-        return invoke("configure", { rule, domains: s.domains });
+        setTlsMode(s.tls.mode);
+        setIncludeText(s.tls.include.join("\n"));
+        setBypassText(s.tls.bypass.join("\n"));
+        return invoke("configure", { rule, tls: s.tls });
       })
       .catch((e) => alertUser(String(e)));
     sync();
@@ -727,6 +744,36 @@ export default function App() {
   function edit(k: string, v: string) {
     editRule({ ...rule, [k]: v });
   }
+  function syncTlsDraft(tls: TlsConfig) {
+    setTlsMode(tls.mode);
+    setIncludeText(tls.include.join("\n"));
+    setBypassText(tls.bypass.join("\n"));
+  }
+  function openSettings() {
+    syncTlsDraft(rt.tls);
+    open("设置");
+    status()
+      .then((s) => syncTlsDraft(s.tls))
+      .catch(() => {});
+  }
+  const parsePatterns = (s: string) =>
+    s
+      .trim()
+      .toLowerCase()
+      .split(/[\s,，]+/)
+      .filter(Boolean);
+  function hostnameOf(url: string) {
+    try {
+      return new URL(url).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+  function wildcardOf(h: string) {
+    if (!h || /^\d+(\.\d+){3}$/.test(h) || h.includes(":")) return "";
+    const parts = h.split(".");
+    return parts.length >= 3 ? "*." + parts.slice(-2).join(".") : "";
+  }
   function configure() {
     task(async () => {
       if (!Number.isInteger(limit) || limit < 1)
@@ -735,20 +782,65 @@ export default function App() {
         dialog === "规则"
           ? rule
           : JSON.parse(localStorage.rule || "null") || fallbackRule;
-      const names =
+      const tls: TlsConfig =
         dialog === "设置"
-          ? domains
-              .trim()
-              .toLowerCase()
-              .split(/[\s,，]+/)
-              .filter(Boolean)
-          : rt.domains;
-      await invoke("configure", { rule: picked, domains: names });
+          ? {
+              mode: tlsMode,
+              include: parsePatterns(includeText),
+              bypass: parsePatterns(bypassText),
+            }
+          : rt.tls;
+      await invoke("configure", { rule: picked, tls });
       localStorage.rule = JSON.stringify(picked);
       localStorage.limit = String(limit);
-      await status();
+      const s = await status();
+      syncTlsDraft(s.tls);
       open("");
-      alertUser("设置已应用到新请求");
+      alertUser("设置已应用到新连接");
+    });
+  }
+  function quickTls(action: "include" | "bypass", pattern: string) {
+    if (!pattern) return;
+    task(async () => {
+      const picked = JSON.parse(localStorage.rule || "null") || fallbackRule;
+      let next: TlsConfig;
+      if (action === "include") {
+        const mode: TlsMode = rt.tls.mode === "all" ? "all" : "list";
+        const bypass = rt.tls.bypass.filter((x) => x !== pattern);
+        const include =
+          mode === "list" && !rt.tls.include.includes(pattern)
+            ? [...rt.tls.include, pattern]
+            : rt.tls.include;
+        next = { mode, include, bypass };
+      } else {
+        const include = rt.tls.include.filter((x) => x !== pattern);
+        const bypass = rt.tls.bypass.includes(pattern)
+          ? rt.tls.bypass
+          : [...rt.tls.bypass, pattern];
+        next = { mode: rt.tls.mode, include, bypass };
+      }
+      await invoke("configure", { rule: picked, tls: next });
+      const s = await status();
+      syncTlsDraft(s.tls);
+      alertUser(
+        action === "include"
+          ? `已开启 ${pattern} 的 HTTPS 解析（重新发起请求生效）`
+          : `已将 ${pattern} 设为直通隧道（重新发起请求生效）`,
+      );
+    });
+  }
+  function certAction(op: "install" | "uninstall") {
+    task(async () => {
+      await invoke("cert_op", { op });
+      const s = await status();
+      setError("");
+      alertUser(
+        op === "install"
+          ? s.cert.installed
+            ? "已安装并信任 Windows 本机调试证书"
+            : "证书尚未确认信任，请检查系统弹窗"
+          : "已从 Windows 当前用户信任区移除证书",
+      );
     });
   }
   const [prepared, prepare] = state<ReturnType<typeof harEntry>[]>([]);
@@ -914,13 +1006,7 @@ export default function App() {
         <Btn label={dark ? "浅色模式" : "深色模式"} act={() => setDark(!dark)}>
           {dark ? <Sun /> : <Moon />}
         </Btn>
-        <Btn
-          label="设置"
-          act={() => {
-            editDomains(rt.domains.join("\n"));
-            open("设置");
-          }}
-        >
+        <Btn label="设置" act={openSettings}>
           <Settings />
         </Btn>
         <div className="sep" />
@@ -1325,18 +1411,70 @@ export default function App() {
                   ))}
                 </div>
               ) : (
-                <div className={skin.hint}>
-                  <h2>
-                    <ShieldCheck />
-                    HTTPS 隧道
-                  </h2>
-                  <p>
-                    如需查看自己测试应用的正文，请先信任本机调试证书，在设置中添加授权域名并重新建立连接。
-                  </p>
-                  <button className="border" onClick={() => open("设置")}>
-                    HTTPS 设置
-                  </button>
-                </div>
+                (() => {
+                  const connectHost = hostnameOf(current.url);
+                  const wild = wildcardOf(connectHost);
+                  const handshakeFailed = current.note.includes("TLS 握手");
+                  return (
+                    <div className={skin.hint}>
+                      <h2>
+                        <ShieldCheck />
+                        {handshakeFailed ? "HTTPS 握手失败" : "HTTPS 加密隧道"}
+                      </h2>
+                      <p>
+                        {handshakeFailed
+                          ? "客户端拒绝了调试证书，可能是尚未信任本机证书，或目标应用启用了证书固定（SSL Pinning）。"
+                          : "当前域名未开启 HTTPS 解析，仅以加密隧道转发。开启解析后，重新发起请求即可查看明文请求头与正文。"}
+                      </p>
+                      {!rt.cert.installed && (
+                        <div className="alert warning">
+                          Windows 本机尚未信任调试证书，请先在 HTTPS
+                          设置中一键安装。
+                        </div>
+                      )}
+                      <div
+                        className="flex"
+                        style={{ flexWrap: "wrap", marginTop: 12 }}
+                      >
+                        {handshakeFailed ? (
+                          connectHost && (
+                            <button
+                              className="primary"
+                              disabled={busy}
+                              onClick={() => quickTls("bypass", connectHost)}
+                            >
+                              跳过 {connectHost}（改为直通）
+                            </button>
+                          )
+                        ) : (
+                          <>
+                            {connectHost && (
+                              <button
+                                className="primary"
+                                disabled={busy}
+                                onClick={() => quickTls("include", connectHost)}
+                              >
+                                解析 {connectHost}
+                              </button>
+                            )}
+                            {wild && (
+                              <button
+                                className="border"
+                                disabled={busy}
+                                onClick={() => quickTls("include", wild)}
+                              >
+                                解析 {wild}
+                              </button>
+                            )}
+                          </>
+                        )}
+                        <button className="border" onClick={openSettings}>
+                          HTTPS 设置
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
               )}
             </>
           ) : current ? (
@@ -1364,9 +1502,17 @@ export default function App() {
                 "仅允许指定的局域网设备连接",
               )}
               <div className={skin.end}>
-                <b>HTTPS 默认使用加密隧道</b>
-                需要查看正文时，可在设置里导出调试证书，并指定要解析的测试域名。
-                <button className="ok" onClick={() => open("设置")}>
+                <b>
+                  {rt.tls.mode === "all"
+                    ? "HTTPS 全局解析已开启"
+                    : rt.tls.mode === "list" && rt.tls.include.length
+                      ? `HTTPS 按规则解析（${rt.tls.include.length} 条）`
+                      : "HTTPS 默认使用加密隧道"}
+                </b>
+                {rt.cert.installed
+                  ? "Windows 本机已信任调试证书，可随时切换全局解析或按域名解析。"
+                  : "需要查看 HTTPS 正文时，可在设置中一键安装 Windows 本机调试证书，并开启全局或按域名解析。"}
+                <button className="ok" onClick={openSettings}>
                   管理 HTTPS <ChevronRight />
                 </button>
               </div>
@@ -1384,11 +1530,27 @@ export default function App() {
           <Wifi />
           {count} 个来源
         </button>
-        <button onClick={() => open("设置")}>
+        <button
+          className={
+            (rt.tls.mode === "all" ||
+              (rt.tls.mode === "list" && rt.tls.include.length > 0)) &&
+            !rt.cert.installed
+              ? "bad"
+              : ""
+          }
+          onClick={openSettings}
+        >
           <ShieldCheck />
-          {rt.domains.length
-            ? "HTTPS · " + rt.domains.length + " 个域名"
-            : "HTTPS 隧道"}
+          {rt.tls.mode === "all"
+            ? "HTTPS 全局解析" +
+              (rt.tls.bypass.length ? ` · 排除 ${rt.tls.bypass.length}` : "")
+            : rt.tls.mode === "list" && rt.tls.include.length
+              ? `HTTPS · ${rt.tls.include.length} 条规则`
+              : "HTTPS 隧道"}
+          {(rt.tls.mode === "all" ||
+            (rt.tls.mode === "list" && rt.tls.include.length > 0)) &&
+            !rt.cert.installed &&
+            " · 未信任证书"}
         </button>
         {rt.warning && (
           <button className="bad" onClick={() => connect()} title={rt.warning}>
@@ -1549,21 +1711,114 @@ export default function App() {
           )}
           {dialog === "设置" && (
             <>
-              <h3>HTTPS 解析</h3>
-              <p>
-                仅用于你有权调试的应用。先导出公钥证书，在测试设备中安装并信任，再填写精确域名。停止调试后请移除证书。已建立的连接需要重新连接。
-              </p>
-              <button className="border" disabled={busy} onClick={saveCert}>
-                <HardDriveDownload />
-                导出本机调试证书
-              </button>
-              <label>本次允许解析的域名 · 每行一个，留空只转发</label>
-              <textarea
-                rows={4}
-                value={domains}
-                onChange={(e) => editDomains(e.target.value)}
-                placeholder="api.demo.test"
-              />
+              <h3>本机调试证书</h3>
+              <div className="between emucard">
+                <span>
+                  <b>
+                    {rt.cert.installed
+                      ? "Windows 当前用户已信任"
+                      : "Windows 尚未安装信任"}
+                  </b>
+                  <br />
+                  <small>
+                    {rt.cert.ready
+                      ? `SHA-256 · ${rt.cert.fingerprint.slice(0, 23)}…`
+                      : "首次安装或导出时自动生成本机 CA（私钥受 DPAPI 保护）"}
+                  </small>
+                </span>
+                <div className="flex">
+                  {rt.cert.installed ? (
+                    <button
+                      className="border bad"
+                      disabled={busy}
+                      onClick={() => certAction("uninstall")}
+                    >
+                      移除信任
+                    </button>
+                  ) : (
+                    <button
+                      className="primary"
+                      disabled={busy}
+                      onClick={() => certAction("install")}
+                    >
+                      <ShieldCheck />
+                      一键安装信任
+                    </button>
+                  )}
+                  <button className="border" disabled={busy} onClick={saveCert}>
+                    <HardDriveDownload />
+                    导出 .cer
+                  </button>
+                </div>
+              </div>
+              <small>
+                手机或模拟器配置代理后，也可直接在浏览器访问{" "}
+                <code>http://flowlens.local/cert</code> 下载证书。
+              </small>
+              <h3 style={{ marginTop: 14 }}>HTTPS 解析模式</h3>
+              <div className="tabs">
+                {(
+                  [
+                    ["off", "仅隧道转发"],
+                    ["list", "按域名解析"],
+                    ["all", "全局解析"],
+                  ] as const
+                ).map(([m, label]) => (
+                  <button
+                    key={m}
+                    className={tlsMode === m ? "active" : ""}
+                    onClick={() => setTlsMode(m)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {tlsMode !== "off" && !rt.cert.installed && (
+                <div className="alert warning">
+                  本机尚未信任调试证书，开启 HTTPS
+                  解析后浏览器或客户端会拦截连接。请先点击上方「一键安装信任」。
+                </div>
+              )}
+              {tlsMode === "off" && (
+                <p>
+                  所有 HTTPS 请求均以透明加密隧道转发，仅记录 CONNECT
+                  摘要，不解密正文。
+                </p>
+              )}
+              {tlsMode === "list" && (
+                <>
+                  <label>
+                    允许解析的域名 · 每行一个，支持精确域名或通配符（如
+                    *.example.com）
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={includeText}
+                    onChange={(e) => setIncludeText(e.target.value)}
+                    placeholder={"api.example.com\n*.demo.test"}
+                  />
+                </>
+              )}
+              {tlsMode === "all" && (
+                <>
+                  <p>
+                    解密全部 HTTPS 流量。若遇到证书固定（SSL
+                    Pinning）导致无法联网，可将对应域名加入下方直通列表。
+                  </p>
+                  <label>
+                    跳过解析的直通域名（可选）· 每行一个，支持 *.example.com
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={bypassText}
+                    onChange={(e) => setBypassText(e.target.value)}
+                    placeholder={"*.apple.com\npinned.example.com"}
+                  />
+                </>
+              )}
+              <small>
+                配置会自动持久化，重启后保留。已建立的长连接需要重新发起请求生效。
+              </small>
               <label>慢请求阈值（毫秒）</label>
               <input
                 type="number"
@@ -1573,7 +1828,7 @@ export default function App() {
               />
               <div className="action">
                 <button className="primary" disabled={busy} onClick={configure}>
-                  应用设置
+                  应用并保存
                 </button>
               </div>
             </>

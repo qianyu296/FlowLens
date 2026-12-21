@@ -53,21 +53,15 @@ async fn replay(app: State<'_, App>, record: Record) -> Res<i64> {
     proxy::replay(app.db.clone(), record).await
 }
 #[tauri::command]
-async fn configure(app: State<'_, App>, rule: Rule, domains: Vec<String>) -> Res<()> {
-    if domains.iter().any(|s| {
-        s.is_empty()
-            || s.len() > 253
-            || !s
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-    }) {
-        return Err("请输入准确域名，不含协议、通配符及端口".into());
+async fn configure(app: State<'_, App>, rule: Rule, tls: TlsConfig) -> Res<()> {
+    let tls = tls.normalized()?;
+    if tls.active() {
+        ensure_ca(&app)?;
     }
-    if !domains.is_empty() {
-        ensure_ca(&app)?
-    }
+    let dir = app.devices.lock().unwrap().dir.clone();
+    tls.save(&dir)?;
     *app.db.rule.write().unwrap() = rule;
-    *app.db.tls.write().unwrap() = domains;
+    *app.db.tls.write().unwrap() = tls;
     Ok(())
 }
 fn ensure_ca(app: &App) -> Res<()> {
@@ -76,6 +70,55 @@ fn ensure_ca(app: &App) -> Res<()> {
         *ca = Some(tls::Ca::load(&app.devices.lock().unwrap().dir)?)
     }
     Ok(())
+}
+fn cert_info(db: &Store) -> Value {
+    match db.ca.read().unwrap().as_ref() {
+        Some(ca) => json!({
+            "ready": true,
+            "installed": ca.is_installed(),
+            "fingerprint": ca.fingerprint
+        }),
+        None => json!({
+            "ready": false,
+            "installed": false,
+            "fingerprint": ""
+        }),
+    }
+}
+#[tauri::command]
+async fn cert_op(app: State<'_, App>, op: String) -> Res<Value> {
+    let db = app.db.clone();
+    match op.as_str() {
+        "status" => Ok(cert_info(&db)),
+        "install" => {
+            ensure_ca(&app)?;
+            let db2 = db.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                db2.ca
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .ok_or_else(|| "未初始化证书".to_string())?
+                    .install()
+            })
+            .await
+            .map_err(err)??;
+            Ok(cert_info(&db))
+        }
+        "uninstall" => {
+            let db2 = db.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Some(ca) = db2.ca.read().unwrap().as_ref() {
+                    ca.uninstall()?;
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .map_err(err)??;
+            Ok(cert_info(&db))
+        }
+        _ => Err("未知证书操作".into()),
+    }
 }
 #[tauri::command]
 async fn state(app: State<'_, App>) -> Res<Value> {
@@ -91,9 +134,17 @@ async fn state(app: State<'_, App>) -> Res<Value> {
         })
         .ok()
         .map(|a| a.ip().to_string());
-    Ok(
-        json!({"active":active,"pending":d.pending(),"ip":addr,"paused":app.db.paused.load(Ordering::Relaxed),"warning":*app.db.error.lock().unwrap(),"domains":*app.db.tls.read().unwrap()}),
-    )
+    let tls = app.db.tls.read().unwrap().clone();
+    let cert = cert_info(&app.db);
+    Ok(json!({
+        "active": active,
+        "pending": d.pending(),
+        "ip": addr,
+        "paused": app.db.paused.load(Ordering::Relaxed),
+        "warning": *app.db.error.lock().unwrap(),
+        "tls": tls,
+        "cert": cert
+    }))
 }
 #[tauri::command]
 async fn mumu() -> Res<Vec<Instance>> {
@@ -227,6 +278,15 @@ fn main() {
             let dir = app.path().app_local_data_dir()?;
             fs::create_dir_all(&dir)?;
             let db = Store::new(dir.join("history.sqlite")).map_err(std::io::Error::other)?;
+            let tls_cfg = TlsConfig::load(&dir);
+            let need_ca = tls_cfg.active() || tls::Ca::exists(&dir);
+            *db.tls.write().unwrap() = tls_cfg;
+            if need_ca {
+                match tls::Ca::load(&dir) {
+                    Ok(ca) => *db.ca.write().unwrap() = Some(ca),
+                    Err(e) => *db.error.lock().unwrap() = format!("加载调试证书失败 · {e}"),
+                }
+            }
             let devices = Devices {
                 dir,
                 active: BTreeMap::new(),
@@ -276,6 +336,7 @@ fn main() {
             pause,
             replay,
             configure,
+            cert_op,
             state,
             mumu,
             device,

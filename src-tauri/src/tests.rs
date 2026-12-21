@@ -140,3 +140,48 @@ async fn independent_sources() {
         vec![rows[1].id]
     );
 }
+
+#[test]
+fn tls_config_rules_and_persistence() {
+    let list_cfg = store::TlsConfig {
+        mode: "list".into(),
+        include: vec!["*.example.com".into(), "api.demo.test".into()],
+        bypass: vec!["pin.example.com".into()],
+    }
+    .normalized()
+    .unwrap();
+    assert!(list_cfg.should_inspect("example.com"));
+    assert!(list_cfg.should_inspect("sub.example.com"));
+    assert!(list_cfg.should_inspect("a.b.example.com"));
+    assert!(!list_cfg.should_inspect("badexample.com"));
+    assert!(!list_cfg.should_inspect("pin.example.com"));
+    assert!(list_cfg.should_inspect("api.demo.test"));
+
+    let all_cfg = store::TlsConfig {
+        mode: "all".into(),
+        include: vec![],
+        bypass: vec!["*.apple.com".into(), "pinned.app".into()],
+    }
+    .normalized()
+    .unwrap();
+    assert!(all_cfg.should_inspect("api.github.com"));
+    assert!(!all_cfg.should_inspect("gs.apple.com"));
+    assert!(!all_cfg.should_inspect("pinned.app"));
+
+    assert!(store::TlsConfig {
+        mode: "list".into(),
+        include: vec!["https://bad.com".into()],
+        bypass: vec![],
+    }
+    .normalized()
+    .is_err());
+
+    let dir = std::env::temp_dir().join(format!("flowlens-tls-cfg-{}", store::now()));
+    std::fs::create_dir(&dir).unwrap();
+    all_cfg.save(&dir).unwrap();
+    let loaded = store::TlsConfig::load(&dir);
+    assert_eq!(loaded, all_cfg);
+    let _ = std::fs::remove_file(dir.join("tls-config.json"));
+    let _ = std::fs::remove_dir(dir);
+}
+

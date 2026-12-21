@@ -130,9 +130,35 @@ fn looped(host: &str, port: u16, c: &Context) -> bool {
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback() || ip == c.addr.ip()))
 }
+fn reply_cert(der: &[u8]) -> Response<Out> {
+    Response::builder()
+        .status(200)
+        .header("content-type", "application/x-x509-ca-cert")
+        .header(
+            "content-disposition",
+            "attachment; filename=\"FlowLens-Local.cer\"",
+        )
+        .body(
+            Full::new(Bytes::copy_from_slice(der))
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap()
+}
 async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, Infallible> {
     if req.uri().to_string() == "/ping" {
         return Ok(reply(200, "FlowLens ready"));
+    }
+    let is_cert_req = req.method() == Method::GET
+        && ((req.uri().host().is_none() && matches!(req.uri().path(), "/cert" | "/flowlens-ca.cer"))
+            || req.uri().host().is_some_and(|h| {
+                h.eq_ignore_ascii_case("flowlens.local") || h.eq_ignore_ascii_case("flowlens.cert")
+            }));
+    if is_cert_req {
+        return Ok(match c.db.ca.read().unwrap().as_ref() {
+            Some(ca) => reply_cert(&ca.der),
+            None => reply(503, "FlowLens CA not initialized yet"),
+        });
     }
     if req.method() != Method::CONNECT {
         let Some(host) = req.uri().host() else {
@@ -154,7 +180,7 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
     if looped(&host, port, &c) || auth.as_str().contains('@') {
         return Ok(reply(400, "Invalid destination"));
     }
-    let inspect = c.db.tls.read().unwrap().contains(&host);
+    let inspect = c.db.tls.read().unwrap().should_inspect(&host);
     let start = Instant::now();
     let mut rec = Record {
         row: Row {
@@ -183,15 +209,35 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
         tokio::spawn(async move {
             let work = async {
                 let Ok(io) = upgrade.await else { return };
-                let Ok(Ok(io)) =
-                    timeout(Duration::from_secs(15), tls.accept(TokioIo::new(io))).await
-                else {
-                    rec.row.note = "TLS 握手失败，请检查应用证书信任".into();
-                    rec.row.ms = start.elapsed().as_millis() as u64;
-                    if !c.db.paused.load(Ordering::Relaxed) {
-                        c.db.record(rec)
+                let io = match timeout(Duration::from_secs(15), tls.accept(TokioIo::new(io))).await
+                {
+                    Ok(Ok(io)) => io,
+                    Err(_) => {
+                        rec.row.note = "TLS 握手超时，客户端未完成连接".into();
+                        rec.row.ms = start.elapsed().as_millis() as u64;
+                        if !c.db.paused.load(Ordering::Relaxed) {
+                            c.db.record(rec)
+                        }
+                        return;
                     }
-                    return;
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        rec.row.note = if msg.contains("AlertReceived")
+                            || msg.contains("UnknownCa")
+                            || msg.contains("CertificateUnknown")
+                            || msg.contains("BadCertificate")
+                            || msg.contains("unexpected eof")
+                        {
+                            format!("TLS 握手被客户端拒绝（未信任证书或存在证书固定） · {msg}")
+                        } else {
+                            format!("TLS 握手失败 · {msg}")
+                        };
+                        rec.row.ms = start.elapsed().as_millis() as u64;
+                        if !c.db.paused.load(Ordering::Relaxed) {
+                            c.db.record(rec)
+                        }
+                        return;
+                    }
                 };
                 let service = service_fn(move |req: Request<Incoming>| {
                     let path = req
@@ -201,7 +247,7 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
                         .unwrap_or("/");
                     let url = format!("https://{auth}{path}");
                     let ctx = c.clone();
-                    let ok = path.starts_with('/') && ctx.db.tls.read().unwrap().contains(&host);
+                    let ok = path.starts_with('/') && ctx.db.tls.read().unwrap().should_inspect(&host);
                     async move {
                         Ok::<_, Infallible>(if ok {
                             forward(req, ctx, url).await
@@ -543,7 +589,11 @@ async fn scoped_tls_and_passthrough() {
     .unwrap();
     for inspect in [false, true] {
         if inspect {
-            db.tls.write().unwrap().push("localhost".into())
+            *db.tls.write().unwrap() = TlsConfig {
+                mode: "list".into(),
+                include: vec!["localhost".into()],
+                bypass: vec![],
+            };
         }
         let c = reqwest::Client::builder()
             .proxy(reqwest::Proxy::all(format!("http://{}", server.addr)).unwrap())
