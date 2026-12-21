@@ -110,6 +110,13 @@ type UpdateInfo = {
   release_url: string;
   download_url: string;
 };
+type CliInfo = {
+  available: boolean;
+  exe_path: string;
+  dir: string;
+  in_path: boolean;
+  mcp_config: string;
+};
 type PendingItem = { key: string; label: string; reason: string };
 type ActiveDevice = {
   name: string;
@@ -427,6 +434,7 @@ export default function App() {
     [bypassText, setBypassText] = state(""),
     [limit, setLimit] = state(Number(localStorage.limit) || 1000),
     [update, setUpdate] = state<UpdateInfo | null>(null),
+    [cli, setCli] = state<CliInfo | null>(null),
     [checkingUpdate, setCheckingUpdate] = state(false),
     [updateProgress, setUpdateProgress] = state<{
       stage: string;
@@ -858,6 +866,9 @@ export default function App() {
     open("设置");
     status()
       .then((s) => syncTlsDraft(s.tls))
+      .catch(() => {});
+    invoke<CliInfo>("cli_info")
+      .then(setCli)
       .catch(() => {});
   }
   const parsePatterns = (s: string) =>
@@ -2259,6 +2270,57 @@ export default function App() {
                 />
                 关闭窗口时自动停止抓包、恢复本机代理并彻底退出
               </label>
+              <h3 style={{ marginTop: 14 }}>CLI 与 MCP</h3>
+              <div className="between emucard">
+                <span>
+                  <b>
+                    {cli?.available
+                      ? cli.in_path
+                        ? "内置 flowlens-cli · 已加入 PATH"
+                        : "内置 flowlens-cli · 未加入 PATH"
+                      : "未检测到内置 flowlens-cli"}
+                  </b>
+                  <br />
+                  <small>
+                    {cli?.available
+                      ? cli.in_path
+                        ? "可在任意新终端直接运行 flowlens-cli status / flowlens-cli mcp"
+                        : cli.exe_path
+                      : "安装正式安装包后自动内置，无需单独下载"}
+                  </small>
+                </span>
+                {cli?.available && (
+                  <div className="flex">
+                    <button
+                      className={cli.in_path ? "border" : "primary"}
+                      disabled={busy}
+                      onClick={() =>
+                        task(async () => {
+                          const next = await invoke<CliInfo>("cli_set_path", {
+                            enable: !cli.in_path,
+                          });
+                          setCli(next);
+                          alertUser(
+                            next.in_path
+                              ? "已将 flowlens-cli 加入当前用户 PATH（新开终端生效）"
+                              : "已从当前用户 PATH 移除 flowlens-cli",
+                          );
+                        })
+                      }
+                    >
+                      {cli.in_path ? "移出 PATH" : "加入 PATH"}
+                    </button>
+                    <button
+                      className="border"
+                      disabled={busy}
+                      onClick={() => copy(cli.mcp_config)}
+                    >
+                      <Copy />
+                      复制 MCP 配置
+                    </button>
+                  </div>
+                )}
+              </div>
               <h3 style={{ marginTop: 14 }}>版本与更新</h3>
               <div className="between emucard">
                 <span>

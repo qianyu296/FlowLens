@@ -41,11 +41,15 @@ jobs:
       - name: Run Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --release
 
+      - name: Build and stage flowlens-cli binary
+        shell: pwsh
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --release --bin flowlens-cli
+          New-Item -ItemType Directory -Force -Path "src-tauri/bin" | Out-Null
+          Copy-Item "src-tauri/target/release/flowlens-cli.exe" "src-tauri/bin/flowlens-cli.exe" -Force
+
       - name: Build NSIS Windows installer
         run: npm run tauri -- build --bundles nsis
-
-      - name: Build flowlens-cli binary
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release --bin flowlens-cli
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4

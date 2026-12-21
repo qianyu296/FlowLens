@@ -1,6 +1,7 @@
 .tools/
 node_modules/
 src-tauri/target/
+src-tauri/bin/*.exe
 src-tauri/gen/
 dist/
 release/

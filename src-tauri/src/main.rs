@@ -694,6 +694,154 @@ async fn install_update(handle: AppHandle, url: String) -> Res<()> {
     Ok(())
 }
 
+fn locate_cli() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    for cand in [dir.join("bin").join("flowlens-cli.exe"), dir.join("flowlens-cli.exe")] {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn norm_dir(s: &str) -> String {
+    s.trim().trim_end_matches(['\\', '/']).to_ascii_lowercase()
+}
+
+fn path_contains(path_env: &str, dir: &str) -> bool {
+    let target = norm_dir(dir);
+    !target.is_empty() && path_env.split(';').any(|p| norm_dir(p) == target)
+}
+
+fn read_user_path() -> String {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey("Environment")
+        .and_then(|k| k.get_value::<String, _>("Path"))
+        .unwrap_or_default()
+}
+
+fn broadcast_env_change() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageTimeoutW(
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: *const u16,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+    }
+    let env: Vec<u16> = "Environment\0".encode_utf16().collect();
+    let mut res: usize = 0;
+    unsafe {
+        // HWND_BROADCAST = 0xFFFF, WM_SETTINGCHANGE = 0x001A, SMTO_ABORTIFHUNG = 0x0002
+        SendMessageTimeoutW(0xFFFF, 0x001A, 0, env.as_ptr(), 0x0002, 2000, &mut res);
+    }
+}
+
+fn update_user_path(dir: &str, enable: bool) -> Res<bool> {
+    let target = norm_dir(dir);
+    if target.is_empty() {
+        return Err("CLI 目录无效".into());
+    }
+    let env_key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            "Environment",
+            winreg::enums::KEY_READ | winreg::enums::KEY_WRITE,
+        )
+        .map_err(err)?;
+    let cur = env_key.get_value::<String, _>("Path").unwrap_or_default();
+    let mut parts: Vec<String> = cur
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let existed = parts.iter().any(|p| norm_dir(p) == target);
+    if enable {
+        if !existed {
+            parts.push(dir.to_string());
+        }
+    } else {
+        parts.retain(|p| norm_dir(p) != target);
+    }
+    let joined = parts.join(";");
+    let mut wide: Vec<u8> = joined
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    if wide.is_empty() {
+        wide = vec![0, 0];
+    }
+    let rv = winreg::RegValue {
+        bytes: wide,
+        vtype: winreg::enums::RegType::REG_EXPAND_SZ,
+    };
+    env_key.set_raw_value("Path", &rv).map_err(err)?;
+    broadcast_env_change();
+    Ok(enable)
+}
+
+fn build_cli_info() -> Value {
+    let Some(exe) = locate_cli() else {
+        return json!({
+            "available": false,
+            "exe_path": "",
+            "dir": "",
+            "in_path": false,
+            "mcp_config": ""
+        });
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let dir_str = exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let in_path = path_contains(&read_user_path(), &dir_str);
+    let mcp_config = serde_json::to_string_pretty(&json!({
+        "mcpServers": {
+            "flowlens": {
+                "command": if in_path { "flowlens-cli" } else { exe_str.as_str() },
+                "args": ["mcp"]
+            }
+        }
+    }))
+    .unwrap_or_default();
+    json!({
+        "available": true,
+        "exe_path": exe_str,
+        "dir": dir_str,
+        "in_path": in_path,
+        "mcp_config": mcp_config
+    })
+}
+
+#[tauri::command]
+fn cli_info() -> Value {
+    build_cli_info()
+}
+
+#[tauri::command]
+fn cli_set_path(app: State<'_, App>, enable: bool) -> Res<Value> {
+    let exe = locate_cli().ok_or("未找到内置的 flowlens-cli.exe")?;
+    let dir = exe
+        .parent()
+        .ok_or("无法定位 CLI 目录")?
+        .to_string_lossy()
+        .to_string();
+    let optout = app.devices.lock().unwrap().dir.join("cli-path-optout");
+    if enable {
+        let _ = fs::remove_file(&optout);
+    } else {
+        let _ = fs::write(&optout, b"1");
+    }
+    update_user_path(&dir, enable)?;
+    Ok(build_cli_info())
+}
+
 fn cleanup(handle: &AppHandle) {
     let state = handle.state::<App>();
     state.control.lock().unwrap().take();
@@ -754,6 +902,20 @@ fn main() {
                     None
                 }
             };
+            if let Some(cli_exe) = locate_cli() {
+                if cli_exe
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+                    && !dir.join("cli-path-optout").exists()
+                {
+                    if let Some(cli_dir) = cli_exe.parent().and_then(|p| p.to_str()) {
+                        if !path_contains(&read_user_path(), cli_dir) {
+                            let _ = update_user_path(cli_dir, true);
+                        }
+                    }
+                }
+            }
             let mon_devices = devices.clone();
             let mon_dir = dir;
             tauri::async_runtime::spawn(async move {
@@ -836,7 +998,9 @@ fn main() {
             set_close_behavior,
             check_update,
             open_release,
-            install_update
+            install_update,
+            cli_info,
+            cli_set_path
         ])
         .build(tauri::generate_context!())
         .expect("无法启动流镜")
