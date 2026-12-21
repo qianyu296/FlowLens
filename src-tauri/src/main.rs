@@ -147,6 +147,7 @@ async fn state(app: State<'_, App>) -> Res<Value> {
     Ok(json!({
         "active": active,
         "pending": d.pending(),
+        "pending_items": d.pending_details(),
         "ip": addr,
         "paused": app.db.paused.load(Ordering::Relaxed),
         "warning": *app.db.error.lock().unwrap(),
@@ -184,6 +185,11 @@ async fn device(
             .map_err(err)??;
         app.db.error.lock().unwrap().clear();
         return Ok(());
+    }
+    if op == "reattach" {
+        let k2 = key.clone();
+        let d2 = devices.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || d2.lock().unwrap().stop(&k2)).await;
     }
     let (addr, label, allowed) = if key == "lan" {
         let allow = ip
@@ -475,7 +481,7 @@ fn main() {
                 *db.error.lock().unwrap() = e
             }
             let ctl = match tauri::async_runtime::block_on(control::start(
-                dir,
+                dir.clone(),
                 db.clone(),
                 devices.clone(),
             )) {
@@ -485,6 +491,31 @@ fn main() {
                     None
                 }
             };
+            let mon_devices = devices.clone();
+            let mon_dir = dir;
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    let targets = mon_devices.lock().unwrap().check_targets();
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    let d = mon_dir.clone();
+                    if let Ok(results) = tauri::async_runtime::spawn_blocking(move || {
+                        targets
+                            .into_iter()
+                            .map(|(k, port, sys)| {
+                                let (st, reason) = probe_source(&d, &k, port, sys);
+                                (k, st, reason, now())
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    {
+                        mon_devices.lock().unwrap().apply_health(results);
+                    }
+                }
+            });
             app.manage(App {
                 db,
                 devices,

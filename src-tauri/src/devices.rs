@@ -259,11 +259,20 @@ fn restore(dir: &Path, name: &str) -> Res<()> {
     }
     fs::remove_file(file).map_err(err)
 }
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct Device {
     pub name: String,
     pub addr: String,
     pub system: bool,
+    pub status: String,
+    pub reason: String,
+    pub checked_at: u64,
+}
+#[derive(Serialize, Clone, Debug)]
+pub struct PendingRestore {
+    pub key: String,
+    pub label: String,
+    pub reason: String,
 }
 pub struct Devices {
     pub dir: PathBuf,
@@ -275,6 +284,95 @@ pub fn valid(name: &str) -> bool {
         || name
             .strip_prefix("mu")
             .is_some_and(|v| v.parse::<u32>().is_ok())
+}
+pub fn probe_source(dir: &Path, key_name: &str, local_port: u16, system: bool) -> (String, String) {
+    if key_name == "local" {
+        if !system {
+            return ("ready".into(), String::new());
+        }
+        let Ok(k) = key() else {
+            return ("disconnected".into(), "无法读取 Windows 代理设置".into());
+        };
+        let enabled = read_value::<u32>(&k, "ProxyEnable").ok().flatten();
+        let server = read_value::<String>(&k, "ProxyServer")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if enabled != Some(1) || !owns(&server, local_port) {
+            return (
+                "disconnected".into(),
+                "Windows 系统代理已被关闭或修改，如需继续抓包请重新接入".into(),
+            );
+        }
+        return ("ready".into(), String::new());
+    }
+    if key_name == "lan" {
+        return ("ready".into(), String::new());
+    }
+    if let Some(v) = key_name.strip_prefix("mu") {
+        let Ok(index) = v.parse::<u32>() else {
+            return ("disconnected".into(), "无效的 MuMu 实例编号".into());
+        };
+        let file = dir.join(format!("restore-{key_name}.json"));
+        let snap = fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok());
+        let Some(Snapshot::MuMu { remote, local, .. }) = snap else {
+            return (
+                "disconnected".into(),
+                "缺少模拟器代理快照，请重新接入".into(),
+            );
+        };
+        let instances = match scan() {
+            Ok(list) => list,
+            Err(e) => {
+                return (
+                    "disconnected".into(),
+                    format!("无法读取 MuMu 状态 · {e}"),
+                )
+            }
+        };
+        let Some(inst) = instances.into_iter().find(|d| d.index == index && d.port > 0) else {
+            return (
+                "disconnected".into(),
+                "MuMu 实例已离线，重新启动后可重新接入或恢复代理".into(),
+            );
+        };
+        let addr = format!("127.0.0.1:{}", inst.port);
+        let r = format!("tcp:{remote}");
+        let l = format!("tcp:{local}");
+        let mapped = adb(&addr, &["reverse", "--list"])
+            .ok()
+            .is_some_and(|out| {
+                out.lines().any(|s| {
+                    s.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .ends_with(&[r.as_str(), l.as_str()])
+                })
+            });
+        if !mapped {
+            return (
+                "disconnected".into(),
+                "ADB 反向通道已断开（模拟器可能已重启），请重新接入".into(),
+            );
+        }
+        match get_proxy(&addr) {
+            Ok(cur) if owns(&cur, remote) => return ("ready".into(), String::new()),
+            Ok(_) => {
+                return (
+                    "disconnected".into(),
+                    "模拟器代理已被外部修改，重新接入前需再次确认".into(),
+                )
+            }
+            Err(e) => {
+                return (
+                    "disconnected".into(),
+                    format!("无法检查模拟器代理 · {e}"),
+                )
+            }
+        }
+    }
+    ("ready".into(), String::new())
 }
 impl Devices {
     pub fn pending(&self) -> Vec<String> {
@@ -292,6 +390,40 @@ impl Devices {
                 (valid(&s) && !self.active.contains_key(&s)).then_some(s)
             })
             .collect()
+    }
+    pub fn pending_details(&self) -> Vec<PendingRestore> {
+        self.pending()
+            .into_iter()
+            .map(|k| {
+                let label = if k == "local" {
+                    "本机 Windows 系统代理".to_string()
+                } else if let Some(idx) = k.strip_prefix("mu") {
+                    format!("MuMu {idx} 模拟器代理")
+                } else {
+                    k.clone()
+                };
+                PendingRestore {
+                    key: k,
+                    label,
+                    reason: "上次退出时未完成代理恢复，请确认设备在线后重试恢复".into(),
+                }
+            })
+            .collect()
+    }
+    pub fn check_targets(&self) -> Vec<(String, u16, bool)> {
+        self.active
+            .iter()
+            .map(|(k, (srv, dev))| (k.clone(), srv.addr.port(), dev.system))
+            .collect()
+    }
+    pub fn apply_health(&mut self, updates: Vec<(String, String, String, u64)>) {
+        for (k, status, reason, checked_at) in updates {
+            if let Some((_, dev)) = self.active.get_mut(&k) {
+                dev.status = status;
+                dev.reason = reason;
+                dev.checked_at = checked_at;
+            }
+        }
     }
     pub fn recover(&self) -> Res<()> {
         let mut warnings = vec![];
@@ -388,6 +520,9 @@ impl Devices {
             name: label,
             addr: server.addr.to_string(),
             system,
+            status: "ready".into(),
+            reason: String::new(),
+            checked_at: crate::store::now(),
         };
         self.active.insert(name.into(), (server, d));
         Ok(())

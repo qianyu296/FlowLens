@@ -292,6 +292,7 @@ fn handle_status(c: &Ctx) -> Res<Value> {
         active.insert(k.clone(), v.clone());
     }
     let pending = d.pending();
+    let pending_items = d.pending_details();
     drop(d);
     let addr = std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {
@@ -305,6 +306,7 @@ fn handle_status(c: &Ctx) -> Res<Value> {
         "pid": std::process::id(),
         "active": active,
         "pending": pending,
+        "pending_items": pending_items,
         "ip": addr,
         "paused": c.db.paused.load(Ordering::Relaxed),
         "warning": *c.db.error.lock().unwrap(),

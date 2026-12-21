@@ -66,7 +66,16 @@ async fn listen_with(
     {
         return Err("请指定测试设备的局域网 IPv4 地址".into());
     }
-    let listener = TcpListener::bind(addr).await.map_err(err)?;
+    let listener = TcpListener::bind(addr).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AddrInUse {
+            format!(
+                "端口 {} 已被其他程序占用，请更换监听端口后重试",
+                addr.port()
+            )
+        } else {
+            err(e)
+        }
+    })?;
     let addr = listener.local_addr().map_err(err)?;
     let token = CancellationToken::new();
     let ctx = Context {

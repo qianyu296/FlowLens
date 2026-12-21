@@ -104,9 +104,19 @@ type UpdateInfo = {
   release_url: string;
   download_url: string;
 };
+type PendingItem = { key: string; label: string; reason: string };
+type ActiveDevice = {
+  name: string;
+  addr: string;
+  system: boolean;
+  status?: string;
+  reason?: string;
+  checked_at?: number;
+};
 type Runtime = {
-  active: Record<string, { name: string; addr: string; system: boolean }>;
+  active: Record<string, ActiveDevice>;
   pending: string[];
+  pending_items?: PendingItem[];
   paused: boolean;
   ip: string;
   warning: string;
@@ -516,11 +526,17 @@ export default function App() {
         return invoke("configure", { rule, tls: s.tls });
       })
       .catch((e) => alertUser(String(e)));
+    const healthTimer = window.setInterval(() => {
+      if (live.current) {
+        status().catch(() => {});
+      }
+    }, 8000);
     sync();
     return () => {
       quit = true;
       clearTimeout(timer);
       clearTimeout(updateTimer);
+      clearInterval(healthTimer);
       window.removeEventListener("resize", onSize);
       document.removeEventListener("visibilitychange", visibility);
     };
@@ -675,15 +691,29 @@ export default function App() {
     open("接入设备");
     if (i === 1) scan();
   }
-  function manage(key: string, system = false, op = "start") {
+  function manage(
+    key: string,
+    system = false,
+    op = "start",
+    customPort?: number,
+  ) {
     task(async () => {
+      const targetPort = customPort ?? +port;
       if (
-        op === "start" &&
+        (op === "start" || op === "reattach") &&
         !key.startsWith("mu") &&
-        (!Number.isInteger(+port) || +port < 1 || +port > 65535)
+        (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535)
       )
         throw Error("端口应为 1 至 65535");
       if (
+        op === "reattach" &&
+        !(await confirmAction(
+          "将重新接入该来源并应用 FlowLens 代理设置。如果你之前手动更改过代理，请确认后继续。",
+        ))
+      )
+        return;
+      if (
+        op === "start" &&
         system &&
         !(await confirmAction(
           "将暂时替换 Windows 当前用户的系统代理。已有网络代理可能中断，请确认后继续。停止或退出时将尝试恢复。",
@@ -702,15 +732,22 @@ export default function App() {
         key,
         system,
         op,
-        port: op === "start" && !key.startsWith("mu") ? +port : 0,
+        port:
+          (op === "start" || op === "reattach") && !key.startsWith("mu")
+            ? targetPort
+            : 0,
         ip: lan,
       });
       const s = await status();
-      if (op === "start") {
+      if (op === "start" || op === "reattach") {
         reset();
         deviceFilter(s.active[key].name);
         open("");
-        alertUser(s.active[key].name + " 已启动 · " + s.active[key].addr);
+        alertUser(
+          s.active[key].name +
+            (op === "reattach" ? " 已重新接入 · " : " 已启动 · ") +
+            s.active[key].addr,
+        );
       } else {
         deviceFilter("");
         domain("");
@@ -939,7 +976,7 @@ export default function App() {
           text: JSON.stringify({
             log: {
               version: "1.2",
-              creator: { name: "FlowLens", version: "0.1.0" },
+              creator: { name: "FlowLens", version: "0.1.1" },
               entries: prepared,
             },
           }),
@@ -1618,9 +1655,21 @@ export default function App() {
             !rt.cert.installed &&
             " · 未信任证书"}
         </button>
-        {rt.warning && (
-          <button className="bad" onClick={() => connect()} title={rt.warning}>
-            查看提醒
+        {Object.values(rt.active).some((d) => d.status === "disconnected") && (
+          <button className="bad" onClick={() => connect()}>
+            <CircleAlert />
+            来源已断开
+          </button>
+        )}
+        {(rt.warning || rt.pending.length > 0) && (
+          <button
+            className="bad"
+            onClick={() => connect()}
+            title={rt.warning || "有待恢复的代理设置"}
+          >
+            {rt.pending.length > 0
+              ? `待恢复 (${rt.pending.length})`
+              : "查看提醒"}
           </button>
         )}
         <span className="grow" />
@@ -1630,7 +1679,7 @@ export default function App() {
         <span className="sep" />
         <button onClick={openSettings}>
           {update?.has_update && <span className={skin.inlineDot} />}
-          FlowLens 0.1.0{update?.has_update ? " · 有更新" : ""}
+          FlowLens 0.1.1{update?.has_update ? " · 有更新" : ""}
         </button>
       </footer>
       {note && !dialog && <div id="toast">{note}</div>}
@@ -1646,31 +1695,67 @@ export default function App() {
             <>
               {rt.warning && <div className="alert warning">{rt.warning}</div>}
               {rt.pending.length > 0 && (
-                <button
-                  className="border"
-                  onClick={() => manage("local", false, "restore")}
-                >
-                  重试恢复上次代理
-                </button>
-              )}
-              {Object.entries(rt.active).map(([key, d]) => (
-                <div key={key} className="between emucard">
-                  <span>
-                    <b>{d.name}</b> · {d.addr}
-                    <br />
-                    <small>
-                      {d.system
-                        ? "系统代理已接管"
-                        : key === "local"
-                          ? "手动代理监听中"
-                          : key === "lan"
-                            ? "仅允许指定设备"
-                            : "ADB 反向通道已接入"}
-                    </small>
-                  </span>
-                  {stop(key)}
+                <div className="alert warning">
+                  <div>
+                    <b>待恢复代理（{rt.pending.length}）</b>
+                    {(rt.pending_items || []).map((p) => (
+                      <div key={p.key} style={{ marginTop: 4 }}>
+                        {p.label}：{p.reason}
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    className="border"
+                    disabled={busy}
+                    onClick={() => manage("local", false, "restore")}
+                  >
+                    重试恢复
+                  </button>
                 </div>
-              ))}
+              )}
+              {Object.entries(rt.active).map(([key, d]) => {
+                const disconnected = d.status === "disconnected";
+                const activePort = Number(d.addr.split(":").pop()) || 8866;
+                return (
+                  <div key={key} className="between emucard">
+                    <span>
+                      <b>{d.name}</b> · {d.addr}{" "}
+                      <b className={disconnected ? "bad" : "ok"}>
+                        {disconnected ? "已断开" : "已就绪"}
+                      </b>
+                      <br />
+                      <small>
+                        {disconnected
+                          ? d.reason || "连接已断开，请重新接入"
+                          : d.system
+                            ? "系统代理已接管"
+                            : key === "local"
+                              ? "手动代理监听中"
+                              : key === "lan"
+                                ? "仅允许指定设备"
+                                : "ADB 反向通道已接入"}
+                        {d.checked_at
+                          ? ` · 检查于 ${new Date(d.checked_at).toLocaleTimeString()}`
+                          : ""}
+                      </small>
+                    </span>
+                    <div className="flex">
+                      {disconnected && (
+                        <button
+                          className="primary"
+                          disabled={busy}
+                          onClick={() =>
+                            manage(key, d.system, "reattach", activePort)
+                          }
+                        >
+                          重新接入
+                        </button>
+                      )}
+                      {stop(key)}
+                    </div>
+                  </div>
+                );
+              })}
               <div className="tabs">
                 {["本机 Windows", "MuMu 模拟器", "手机与 POS"].map((n, i) => (
                   <button
@@ -1909,7 +1994,7 @@ export default function App() {
                 <span>
                   <b>
                     {update?.has_update && <span className={skin.inlineDot} />}
-                    FlowLens v{update?.current_version || "0.1.0"}
+                    FlowLens v{update?.current_version || "0.1.1"}
                     {update?.current_commit &&
                     update.current_commit !== "unknown"
                       ? ` · ${update.current_commit}`

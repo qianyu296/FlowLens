@@ -94,7 +94,10 @@ fn mumu_info_and_ownership() {
     assert_eq!(v[1].port, 16416);
     assert_eq!(v[0].port, 0);
     assert!(!devices::owns("127.0.0.1:8000", 8866));
+    assert!(!devices::owns("", 8866));
     assert!(devices::owns("127.0.0.1:8866", 8866));
+    assert!(devices::owns("http=127.0.0.1:8866;https=127.0.0.1:8866", 8866));
+    assert!(!devices::owns("http=127.0.0.1:8866;https=127.0.0.1:7890", 8866));
 }
 
 #[tokio::test]
