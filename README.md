@@ -1,37 +1,46 @@
 # FlowLens 流镜
 
-Windows x64 桌面网络调试工具。使用 Tauri 2、Rust、React、TypeScript 和 Vite，界面打包在应用内，运行依赖 WebView2。无需启动浏览器或开发服务器。
+Windows x64 桌面网络调试工具。基于 Tauri 2、Rust、React 19、TypeScript 与 Vite 构建，界面内嵌在桌面应用中，依赖系统 WebView2 运行，无需启动浏览器或独立开发服务器。
 
-**当前版本 v0.1.0** · [开发交接与迭代计划](docs/DEVELOPER_HANDOFF.md) · [推荐的下一项开发任务](docs/DEVELOPER_HANDOFF.md#下一项任务)
+**当前版本 v0.4.0** · [Releases 下载](https://github.com/qianyu296/FlowLens/releases) · [开发交接与迭代计划](docs/DEVELOPER_HANDOFF.md)
 
-## 开始使用
+## 核心能力
 
-- 仓库提供源码，构建方法见下文。已有安装包时运行 `FlowLens_0.1.0_x64-setup.exe`。便携版解压整个文件夹，保留 `flowlens.exe` 和 `WebView2Loader.dll` 在同一目录。
-- 初次启动不会接管 Windows 网络。选择「接入」→「本机 Windows」后可启动手动代理，默认地址为 127.0.0.1，端口 8866。也可确认后临时启用系统代理。已有代理不会自动串联，不支持 PAC 接管。
-- 运行 MuMu 后选择「接入」→「MuMu 模拟器」→「接入实例」。每个实例独立分配端口，需开启可用的 ADB。停止前请保持模拟器在线。若异常退出，重新打开流镜可尝试恢复，离线实例启动后请重试恢复。
-- 选择「手机与 POS」，填写测试设备的局域网 IPv4，将该设备的 Wi-Fi 代理指向电脑地址和监听端口。一次只接入一个指定 IP。退出后在设备上清除手动代理。
-- 「暂停记录」保留网络转发。「停止并恢复」关闭相应来源。窗口右上角支持切换主题和布局，托盘按钮可以隐藏窗口，退出程序会尝试恢复代理。
+- **多来源同台调试与退出恢复**
+  - **本机 Windows**：支持仅开本地监听（默认 `127.0.0.1:8866`）或经确认后临时接管当前用户系统代理；关闭窗口、停止来源或退出程序时自动恢复原代理设置（检测到 PAC 时拒绝覆盖）。
+  - **MuMu 模拟器**：自动定位 MuMuManager 与 ADB，支持多实例独立端口与反向映射，提供连接状态探测与断线重连/恢复。
+  - **手机与 POS（局域网）**：支持添加多个受控局域网测试设备 IPv4 来源，支持自定义设备别名、按来源独立暂停记录与视图切换。
+- **HTTPS 解析与本机证书**
+  - 支持 **加密隧道**、**按域名解析**（精确域名与 `*.example.com` 通配符）以及 **全局解析 + 直通排除列表**（跳过证书固定域名），配置自动持久化。
+  - 证书私钥受 Windows DPAPI 保护；可在「设置」中一键安装/移除当前用户受信任根证书，或导出 `.cer` / 在客户端访问 `http://flowlens.local/cert` 下载。
+- **长连接实时视图（SSE / WebSocket）**
+  - `text/event-stream` (SSE) 与 WebSocket (`ws://` / 解密后的 `wss://`) 在连接建立后立即进入列表，无需等待连接关闭。
+  - 详情页实时增量展示事件/消息帧流，支持按 `↓ 接收` / `↑ 发送` 方向筛选、复制与展开长消息。
+- **规则、Mock、改写与断点拦截**
+  - 支持有序业务判定规则（按域名、路径前缀与 JSON 字段值标记业务失败，同时保留原始 HTTP 状态码）。
+  - 支持受控域名响应 Mock、响应改写（可一键对比原始内容与修改后内容）、请求/响应阶段断点拦截（带超时处置，不永久阻塞）与规则一键回滚。
+- **排查、对比、重放与分享**
+  - 支持虚拟列表、多条件与已保存筛选条件、收藏、正文全文搜索、慢请求阈值筛选、按来源/热点域名统计（**流量统计**弹窗）。
+  - 支持两条请求并排对比（展示 Header 差异及 JSON 结构字段的新增/删除/值变化/类型变化）、编辑重放、脱敏 HAR 导入导出与复制脱敏 Bash cURL。
+- **大文件落盘、容量保护与内置更新**
+  - 大于 `512 KiB` 的响应体支持按需落盘到应用数据目录 `blobs/`，详情页可直接复制路径或调用资源管理器定位文件，并在清理时仅回收不再被引用的孤立临时文件。
+  - 设置中可配置实时记录上限、磁盘容量告警阈值与历史快照保留天数；超限或超期时显示明确告警，**手动保存的 SQLite 快照永远不会被自动静默删除**。
+  - 内置 GitHub 新版本检查（红点提示）与带下载进度条的原位覆盖更新，保留本机数据与配置。
 
-## HTTPS 与数据
+## 安装与开始使用
 
-默认以加密隧道转发。需要查看 HTTPS 正文时，在「设置」中点击「一键安装信任」将本机 CA 安装到 Windows 当前用户受信任根证书（也可导出 `.cer` 或在代理客户端访问 `http://flowlens.local/cert` 下载），然后切换为「按域名解析」（支持精确域名与 `*.example.com` 通配符）或「全局解析」（配合直通排除列表跳过证书固定域名）。配置自动持久化，并在加密隧道详情页支持一键加入解析或跳过。私钥由 Windows DPAPI 保护；调试后可在设置中一键移除信任证书。忽略系统代理的应用、证书固定、HTTP/3 和非 HTTP 流量可能无法解析。
-
-当前记录保留约 10 万条，单侧正文预览上限 512 KiB。历史记录手动保存到本机 SQLite，含原始请求头和正文。导出 HAR 或复制 cURL 会遮盖常见敏感字段，分享前请检查预览。重放会真实请求目标服务，注意重复操作。断点、改写、弱网和 WebSocket 消息查看尚未加入。
-
-## 本机开发
-
-准备 Windows x64、Node.js 24、Rust stable、匹配 Rust 目标的 Windows 编译工具和 WebView2。在仓库根目录的 PowerShell 中执行以下命令。
-
-```powershell
-npm ci
-npm run tauri -- dev
-```
-
-运行 `npm run tauri -- build --bundles nsis` 生成安装包。GNU 目标需随 EXE 分发 WebView2Loader.dll。新克隆的仓库不含 `.tools`，请直接使用本机已配置的工具链，跳过仅供原隔离环境使用的 `env.ps1`。
+1. **安装运行**：从 [Releases](https://github.com/qianyu296/FlowLens/releases) 下载 `FlowLens_0.4.0_x64-setup.exe` 安装（安装包内已内置 `flowlens-cli.exe`）。应用数据位于 `%LOCALAPPDATA%\dev.flowlens.desktop\`。
+2. **接入流量**：
+   - 本机调试：选择「接入设备」→「本机 Windows」，可手动配置代理或确认后接管系统代理；注意软件自身不自动串联已有上游代理或 TUN/VPN，同时开启系统级 TUN 代理软件时请留意端口/路由接管顺序。
+   - MuMu 模拟器：启动目标模拟器并开启 ADB 后，在「MuMu 模拟器」页扫描并接入实例。
+   - 手机 / POS：在「手机与 POS」填写设备局域网 IPv4，并将设备 Wi-Fi 代理指向电脑局域网 IP 与监听端口；测试完成后清除设备端代理。
+3. **开启 HTTPS 明文查看**：在「设置」中点击「一键安装信任」安装本机 CA，然后开启「按域名解析」或「全局解析」。忽略系统代理的应用、强证书固定（SSL Pinning）、HTTP/3 与非 HTTP 流量无法解密。
 
 ## CLI 与 MCP Server
 
-FlowLens 桌面端运行时会自动在 `127.0.0.1` 随机端口启动本地控制接口，并将连接信息写入 `%LOCALAPPDATA%\dev.flowlens.desktop\control.json`（退出时自动清理）。配套控制台程序 `flowlens-cli.exe` 支持直接命令行调试以及作为 **MCP Server** 接入 AI 客户端（Antigravity、Cursor、Claude Desktop 等）。
+桌面端已随安装包内置 `flowlens-cli.exe`。打开桌面端「设置」→「CLI 与 MCP 工具」即可**一键将 `flowlens-cli` 加入当前用户 PATH**，并一键复制 **MCP Server** 配置。
+
+FlowLens 运行时会在 `127.0.0.1` 随机端口启动本地受鉴权控制服务，并将连接信息写入 `%LOCALAPPDATA%\dev.flowlens.desktop\control.json`（退出时自动清理）。
 
 ### 常用 CLI 命令
 
@@ -48,21 +57,29 @@ flowlens-cli show 42
 # 实时跟踪流量
 flowlens-cli watch --api
 
-# 切换 HTTPS 全局解析 / 添加通配符规则 / 跳过证书固定域名
+# 搜索正文与 URL
+flowlens-cli search order --limit 20
+
+# 切换 HTTPS 解析模式 / 添加规则 / 跳过域名
 flowlens-cli tls set --mode all
 flowlens-cli tls add *.example.com
 flowlens-cli tls bypass pinned.example.com
+
+# 管理本机或模拟器代理与记录状态
+flowlens-cli device start-local --port 8866 --system
+flowlens-cli pause
+flowlens-cli resume
 ```
 
 ### MCP Server 配置（stdio）
 
-在支持 MCP 的客户端配置中加入：
+在支持 MCP 的客户端（Antigravity、Cursor、Claude Desktop 等）中配置（若已加入 PATH，可直接填写 `"command": "flowlens-cli.exe"`）：
 
 ```json
 {
   "mcpServers": {
     "flowlens": {
-      "command": "C:\\path\\to\\flowlens-cli.exe",
+      "command": "flowlens-cli.exe",
       "args": ["mcp"]
     }
   }
@@ -71,3 +88,30 @@ flowlens-cli tls bypass pinned.example.com
 
 提供工具：`flowlens_status`、`flowlens_list_requests`、`flowlens_get_request`、`flowlens_search_requests`、`flowlens_configure_https`、`flowlens_control_capture`、`flowlens_replay_request`、`flowlens_manage_sessions`、`flowlens_manage_device`。
 
+## 本机开发与构建
+
+环境要求：Windows x64、Node.js 22+、Rust stable、对应 Rust 目标（MSVC 或 GNU MinGW-w64）及 WebView2 Runtime。在仓库根目录运行：
+
+```powershell
+npm ci
+npm run tauri -- dev
+```
+
+常用检查与打包命令：
+
+```powershell
+# 前端测试与构建检查
+npm test
+npm run build
+
+# Rust 单元测试
+cargo test --manifest-path src-tauri/Cargo.toml --release
+
+# 先构建并暂存内置 CLI，再生成 NSIS 中文安装包
+cargo build --manifest-path src-tauri/Cargo.toml --release --bin flowlens-cli
+New-Item -ItemType Directory -Force -Path src-tauri/bin | Out-Null
+Copy-Item src-tauri/target/release/flowlens-cli.exe src-tauri/bin/flowlens-cli.exe -Force
+npm run tauri -- build --bundles nsis
+```
+
+GitHub Actions（[build-windows.yml](.github/workflows/build-windows.yml)）会在推送 `main` 或 `v*` tag 时自动构建 `flowlens-cli.exe` 与 Windows NSIS 安装包并发布到 GitHub Releases。
