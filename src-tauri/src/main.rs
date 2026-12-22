@@ -178,6 +178,66 @@ fn resolve_break(app: State<'_, App>, id: String, decision: BreakDecision) -> Re
     Ok(app.db.resolve_break(&id, decision))
 }
 #[tauri::command]
+fn active_streams(app: State<'_, App>) -> Res<Vec<Row>> {
+    app.db.active_streams()
+}
+#[tauri::command]
+fn stream_events(app: State<'_, App>, id: i64, after_seq: u64) -> Res<Vec<StreamEvent>> {
+    app.db.stream_events(id, after_seq)
+}
+#[tauri::command]
+fn storage_stats(app: State<'_, App>) -> StorageStats {
+    app.db.storage_stats()
+}
+#[tauri::command]
+fn get_capacity(app: State<'_, App>) -> CapacityConfig {
+    app.db.capacity.read().unwrap().clone()
+}
+#[tauri::command]
+fn save_capacity(app: State<'_, App>, config: CapacityConfig) -> Res<Value> {
+    let cap = config.normalized();
+    let dir = app.devices.lock().unwrap().dir.clone();
+    cap.save(&dir)?;
+    *app.db.capacity.write().unwrap() = cap.clone();
+    let _ = app.db.trim_live_to_capacity();
+    Ok(json!({
+        "config": cap,
+        "stats": app.db.storage_stats()
+    }))
+}
+#[tauri::command]
+fn cleanup_blobs(app: State<'_, App>) -> StorageStats {
+    app.db.prune_orphan_blobs();
+    app.db.storage_stats()
+}
+#[tauri::command]
+fn reveal_blob(app: State<'_, App>, path: String) -> Res<()> {
+    let target = std::path::PathBuf::from(&path);
+    let canon_target = fs::canonicalize(&target).map_err(|_| "文件不存在或已被清理".to_string())?;
+    let spill_dir = app
+        .db
+        .spill_dir
+        .as_ref()
+        .ok_or("未配置落盘目录")?;
+    let canon_dir = fs::canonicalize(spill_dir).map_err(err)?;
+    if !canon_target.starts_with(&canon_dir) {
+        return Err("仅允许定位 FlowLens 落盘目录内的文件".into());
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(format!("/select,{}", canon_target.display()))
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(err)?;
+    Ok(())
+}
+#[tauri::command]
+async fn traffic_stats(app: State<'_, App>) -> Res<TrafficStats> {
+    let db = app.db.clone();
+    tauri::async_runtime::spawn_blocking(move || db.traffic_stats())
+        .await
+        .map_err(err)
+}
+#[tauri::command]
 async fn state(app: State<'_, App>) -> Res<Value> {
     let d = app.devices.lock().unwrap();
     let mut active = BTreeMap::new();
@@ -198,6 +258,7 @@ async fn state(app: State<'_, App>) -> Res<Value> {
         + rs.mocks.iter().filter(|m| m.enabled).count()
         + rs.breakpoints.iter().filter(|b| b.enabled).count();
     drop(rs);
+    let storage = app.db.storage_stats();
     Ok(json!({
         "active": active,
         "pending": d.pending(),
@@ -209,7 +270,8 @@ async fn state(app: State<'_, App>) -> Res<Value> {
         "tls": tls,
         "cert": cert,
         "pending_breaks": app.db.pending_breaks(),
-        "rules_active": rules_active
+        "rules_active": rules_active,
+        "storage": storage
     }))
 }
 #[tauri::command]
@@ -976,6 +1038,7 @@ fn main() {
             let need_ca = tls_cfg.active() || tls::Ca::exists(&dir);
             *db.tls.write().unwrap() = tls_cfg;
             *db.ruleset.write().unwrap() = Ruleset::load(&dir);
+            *db.capacity.write().unwrap() = CapacityConfig::load(&dir);
             if need_ca {
                 match tls::Ca::load(&dir) {
                     Ok(ca) => *db.ca.write().unwrap() = Some(ca),
@@ -1102,7 +1165,15 @@ fn main() {
             get_rules,
             save_rules,
             rollback_rules,
-            resolve_break
+            resolve_break,
+            active_streams,
+            stream_events,
+            storage_stats,
+            get_capacity,
+            save_capacity,
+            cleanup_blobs,
+            reveal_blob,
+            traffic_stats
         ])
         .build(tauri::generate_context!())
         .expect("无法启动流镜")

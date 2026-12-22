@@ -9,18 +9,25 @@ use hyper::{
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::{
     convert::Infallible,
-    io::Read,
+    io::{BufWriter, Read, Write},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
 type Out = UnsyncBoxBody<Bytes, std::io::Error>;
 const LIMIT: usize = 512 * 1024;
+const MAX_SPILL_BYTES: u64 = 256 * 1024 * 1024;
+static BLOB_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct Server {
     pub addr: SocketAddr,
     token: CancellationToken,
@@ -158,6 +165,14 @@ fn reply_cert(der: &[u8]) -> Response<Out> {
         )
         .unwrap()
 }
+fn is_ws_upgrade<B>(req: &Request<B>) -> bool {
+    req.method() == Method::GET
+        && req
+            .headers()
+            .get("upgrade")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
 async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, Infallible> {
     if req.uri().to_string() == "/ping" {
         return Ok(reply(200, "FlowLens ready"));
@@ -183,6 +198,10 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
             return Ok(reply(400, "Unsupported proxy target"));
         }
         let url = req.uri().to_string();
+        if is_ws_upgrade(&req) {
+            let ws_url = url.replacen("http://", "ws://", 1);
+            return Ok(websocket_proxy(req, c, ws_url, false).await);
+        }
         return Ok(forward(req, c, url).await);
     }
     let Some(auth) = req.uri().authority().cloned() else {
@@ -259,18 +278,23 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
                         .map(|p| p.as_str())
                         .unwrap_or("/");
                     let url = format!("https://{auth}{path}");
+                    let ws_url = format!("wss://{auth}{path}");
                     let ctx = c.clone();
                     let ok = path.starts_with('/') && ctx.db.tls.read().unwrap().should_inspect(&host);
                     async move {
                         Ok::<_, Infallible>(if ok {
-                            forward(req, ctx, url).await
+                            if is_ws_upgrade(&req) {
+                                websocket_proxy(req, ctx, ws_url, true).await
+                            } else {
+                                forward(req, ctx, url).await
+                            }
                         } else {
                             reply(421, "Reconnect")
                         })
                     }
                 });
                 let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(io), service)
+                    .serve_connection_with_upgrades(TokioIo::new(io), service)
                     .await;
             };
             tokio::select! {_=cancel.cancelled()=>{},_=work=>{}}
@@ -343,16 +367,69 @@ fn clean(mut h: HeaderMap) -> HeaderMap {
 struct Preview {
     data: Vec<u8>,
     n: u64,
+    spill_dir: Option<PathBuf>,
+    spill_path: Option<PathBuf>,
+    spill_writer: Option<BufWriter<std::fs::File>>,
+    spill_bytes: u64,
+    allow_spill: bool,
 }
 impl Preview {
+    fn with_spill(db: &Store) -> Self {
+        let allow_spill = db.capacity.read().unwrap().spill_large;
+        Self {
+            spill_dir: if allow_spill { db.spill_dir.clone() } else { None },
+            allow_spill,
+            ..Default::default()
+        }
+    }
     fn add(&mut self, b: &[u8]) {
+        let prev_n = self.n;
         self.n += b.len() as u64;
-        self.data
-            .extend_from_slice(&b[..b.len().min(LIMIT - self.data.len())])
+        if self.data.len() < LIMIT {
+            let take = b.len().min(LIMIT - self.data.len());
+            self.data.extend_from_slice(&b[..take]);
+        }
+        if self.n > LIMIT as u64 && self.allow_spill {
+            if self.spill_writer.is_none() {
+                if let Some(ref dir) = self.spill_dir {
+                    let seq = BLOB_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let path = dir.join(format!("resp-{}-{seq}.bin", now()));
+                    if let Ok(file) = std::fs::File::create(&path) {
+                        let mut w = BufWriter::new(file);
+                        if prev_n <= LIMIT as u64 {
+                            // Spill the portion of `data` that came before this chunk
+                            let prior = prev_n as usize;
+                            if prior > 0 && prior <= self.data.len() {
+                                if w.write_all(&self.data[..prior]).is_ok() {
+                                    self.spill_bytes += prior as u64;
+                                }
+                            }
+                        }
+                        self.spill_path = Some(path);
+                        self.spill_writer = Some(w);
+                    }
+                }
+            }
+            if let Some(ref mut w) = self.spill_writer {
+                let remaining = MAX_SPILL_BYTES.saturating_sub(self.spill_bytes);
+                if remaining > 0 {
+                    let to_write = b.len().min(remaining as usize);
+                    if w.write_all(&b[..to_write]).is_ok() {
+                        self.spill_bytes += to_write as u64;
+                    }
+                }
+            }
+        }
     }
     fn finish(&mut self, part: &mut Part) {
         part.bytes = self.n;
         part.truncated = self.n > LIMIT as u64;
+        if let Some(mut w) = self.spill_writer.take() {
+            let _ = w.flush();
+        }
+        if let Some(path) = self.spill_path.take() {
+            part.blob_path = path.to_string_lossy().into_owned();
+        }
         let enc = part
             .headers
             .iter()
@@ -404,6 +481,9 @@ impl Drop for Capture {
             self.out.finish(&mut r.response);
             r.row.ms = self.start.elapsed().as_millis() as u64;
             r.row.size = self.out.n;
+            if !r.response.blob_path.is_empty() && r.row.note.is_empty() {
+                r.row.note = format!("大响应已落盘 · {:.1} MB", self.out.n as f64 / (1024.0 * 1024.0));
+            }
             if !self.complete
                 && r.response
                     .headers
@@ -418,6 +498,482 @@ impl Drop for Capture {
             self.db.record(r)
         }
     }
+}
+
+struct SseCapture {
+    db: Arc<Store>,
+    rid: i64,
+    status: u16,
+    start: Instant,
+    total_bytes: u64,
+    seq: u64,
+    line_buf: String,
+    cur_event: String,
+    cur_data: Vec<String>,
+    preview: Vec<u8>,
+    complete: bool,
+}
+impl SseCapture {
+    fn feed(&mut self, chunk: &[u8]) {
+        self.total_bytes += chunk.len() as u64;
+        if self.preview.len() < LIMIT {
+            let take = chunk.len().min(LIMIT - self.preview.len());
+            self.preview.extend_from_slice(&chunk[..take]);
+        }
+        self.line_buf.push_str(&String::from_utf8_lossy(chunk));
+        while let Some(pos) = self.line_buf.find('\n') {
+            let mut line = self.line_buf[..pos].to_string();
+            self.line_buf.drain(..=pos);
+            if line.ends_with('\r') {
+                line.pop();
+            }
+            if line.is_empty() {
+                self.dispatch_event();
+            } else if line.starts_with(':') {
+                continue;
+            } else if let Some(rest) = line.strip_prefix("event:") {
+                self.cur_event = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                self.cur_data.push(rest.trim_start().to_string());
+            }
+        }
+    }
+    fn dispatch_event(&mut self) {
+        if self.cur_data.is_empty() && self.cur_event.is_empty() {
+            return;
+        }
+        self.seq += 1;
+        let text = self.cur_data.join("\n");
+        let bytes = text.len() as u64;
+        let event_name = if self.cur_event.is_empty() {
+            "message".to_string()
+        } else {
+            std::mem::take(&mut self.cur_event)
+        };
+        self.cur_data.clear();
+        let ev = StreamEvent {
+            seq: self.seq,
+            ts: now(),
+            dir: "in".into(),
+            kind: "sse".into(),
+            event: event_name,
+            text,
+            bytes,
+        };
+        let _ = self.db.append_stream_event(self.rid, &ev);
+        let note = format!("SSE 连接中 · {} 条消息", self.seq);
+        let preview_text = String::from_utf8_lossy(&self.preview).into_owned();
+        let _ = self.db.update_stream_row(
+            self.rid,
+            self.status,
+            self.start.elapsed().as_millis() as u64,
+            self.total_bytes,
+            &note,
+            "open",
+            self.seq,
+            Some(&preview_text),
+        );
+    }
+}
+impl Drop for SseCapture {
+    fn drop(&mut self) {
+        if !self.cur_data.is_empty() || !self.cur_event.is_empty() {
+            self.dispatch_event();
+        }
+        let note = if self.complete {
+            format!("SSE 已结束 · {} 条消息", self.seq)
+        } else {
+            format!("SSE 连接中断 · {} 条消息", self.seq)
+        };
+        let preview_text = String::from_utf8_lossy(&self.preview).into_owned();
+        let _ = self.db.update_stream_row(
+            self.rid,
+            self.status,
+            self.start.elapsed().as_millis() as u64,
+            self.total_bytes,
+            &note,
+            "closed",
+            self.seq,
+            Some(&preview_text),
+        );
+    }
+}
+
+async fn read_ws_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> std::io::Result<Option<(Vec<u8>, u8, Vec<u8>)>> {
+    let mut head = [0u8; 2];
+    match r.read_exact(&mut head).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut raw = Vec::with_capacity(64);
+    raw.extend_from_slice(&head);
+    let opcode = head[0] & 0x0f;
+    let masked = (head[1] & 0x80) != 0;
+    let len7 = (head[1] & 0x7f) as u64;
+    let payload_len = if len7 == 126 {
+        let mut b = [0u8; 2];
+        r.read_exact(&mut b).await?;
+        raw.extend_from_slice(&b);
+        u16::from_be_bytes(b) as u64
+    } else if len7 == 127 {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).await?;
+        raw.extend_from_slice(&b);
+        u64::from_be_bytes(b)
+    } else {
+        len7
+    };
+    if payload_len > 16 * 1024 * 1024 {
+        return Err(std::io::Error::other("WebSocket frame > 16 MiB"));
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        r.read_exact(&mut mask).await?;
+        raw.extend_from_slice(&mask);
+    }
+    let mut payload = vec![0u8; payload_len as usize];
+    if payload_len > 0 {
+        r.read_exact(&mut payload).await?;
+        raw.extend_from_slice(&payload);
+    }
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Ok(Some((raw, opcode, payload)))
+}
+
+fn ws_event_from_frame(seq: u64, dir: &str, opcode: u8, payload: &[u8]) -> StreamEvent {
+    let bytes = payload.len() as u64;
+    let (kind, text) = match opcode {
+        0x1 => (
+            "ws-text".to_string(),
+            String::from_utf8_lossy(payload).into_owned(),
+        ),
+        0x2 => ("ws-bin".to_string(), format!("[二进制帧 · {bytes} 字节]")),
+        0x8 => {
+            let code = if payload.len() >= 2 {
+                u16::from_be_bytes([payload[0], payload[1]])
+            } else {
+                1000
+            };
+            let reason = if payload.len() > 2 {
+                String::from_utf8_lossy(&payload[2..]).into_owned()
+            } else {
+                String::new()
+            };
+            (
+                "ws-close".to_string(),
+                if reason.is_empty() {
+                    format!("关闭连接 ({code})")
+                } else {
+                    format!("关闭连接 ({code}): {reason}")
+                },
+            )
+        }
+        0x9 => ("ws-ping".to_string(), format!("PING ({bytes} B)")),
+        0xA => ("ws-pong".to_string(), format!("PONG ({bytes} B)")),
+        other => (
+            "ws-bin".to_string(),
+            format!("[Frame opcode={other} · {bytes} B]"),
+        ),
+    };
+    StreamEvent {
+        seq,
+        ts: now(),
+        dir: dir.into(),
+        kind,
+        event: String::new(),
+        text,
+        bytes,
+    }
+}
+
+trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
+
+fn build_upstream_tls_connector(db: &Store) -> Res<tokio_rustls::TlsConnector> {
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if let Some(ref ca) = *db.ca.read().unwrap() {
+        let _ = roots.add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+            ca.der.clone(),
+        ));
+    }
+    let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(err)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(cfg)))
+}
+
+async fn websocket_proxy(
+    mut req: Request<Incoming>,
+    c: Context,
+    ws_url: String,
+    use_tls: bool,
+) -> Response<Out> {
+    let start = Instant::now();
+    let Ok(parsed) = reqwest::Url::parse(&ws_url) else {
+        return reply(400, "Invalid WebSocket URL");
+    };
+    let Some(host) = parsed.host_str().map(|s| s.to_string()) else {
+        return reply(400, "Missing WebSocket host");
+    };
+    let port = parsed.port_or_known_default().unwrap_or(if use_tls { 443 } else { 80 });
+    let path_q = match parsed.query() {
+        Some(q) => format!("{}?{}", parsed.path(), q),
+        None => parsed.path().to_string(),
+    };
+    let req_headers = headers(req.headers());
+    let tcp = match timeout(Duration::from_secs(15), TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(s)) => s,
+        _ => return reply(502, "WebSocket upstream connect failed"),
+    };
+    let mut upstream: Box<dyn AsyncIo> = if use_tls {
+        let Ok(connector) = build_upstream_tls_connector(&c.db) else {
+            return reply(502, "TLS connector error");
+        };
+        let Ok(sni) = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone()) else {
+            return reply(400, "Invalid TLS server name");
+        };
+        match timeout(Duration::from_secs(15), connector.connect(sni, tcp)).await {
+            Ok(Ok(tls)) => Box::new(tls),
+            _ => return reply(502, "WebSocket TLS handshake failed"),
+        }
+    } else {
+        Box::new(tcp)
+    };
+
+    let mut raw_req = format!("GET {path_q} HTTP/1.1\r\n");
+    if !req.headers().contains_key("host") {
+        let host_hdr = if parsed.port().is_some() {
+            format!("{host}:{port}")
+        } else {
+            host.clone()
+        };
+        raw_req.push_str(&format!("Host: {host_hdr}\r\n"));
+    }
+    for (k, v) in req.headers() {
+        let name = k.as_str();
+        if name.eq_ignore_ascii_case("proxy-connection")
+            || name.eq_ignore_ascii_case("sec-websocket-extensions")
+        {
+            continue;
+        }
+        if let Ok(vs) = v.to_str() {
+            raw_req.push_str(&format!("{name}: {vs}\r\n"));
+        }
+    }
+    raw_req.push_str("\r\n");
+    if upstream.write_all(raw_req.as_bytes()).await.is_err() || upstream.flush().await.is_err() {
+        return reply(502, "WebSocket upgrade write failed");
+    }
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 1024];
+    let hdr_end = loop {
+        match timeout(Duration::from_secs(15), upstream.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => return reply(502, "WebSocket upgrade read failed"),
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                if buf.len() > 32 * 1024 {
+                    return reply(502, "WebSocket upgrade header too large");
+                }
+            }
+        }
+    };
+    let head_str = String::from_utf8_lossy(&buf[..hdr_end]);
+    let leftover = buf[hdr_end + 4..].to_vec();
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(502);
+
+    let mut out_builder = Response::builder().status(status_code);
+    let mut resp_headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k_trim = k.trim();
+            let v_trim = v.trim();
+            resp_headers.push((k_trim.to_string(), v_trim.to_string()));
+            if let (Ok(hn), Ok(hv)) = (
+                hyper::header::HeaderName::from_bytes(k_trim.as_bytes()),
+                hyper::header::HeaderValue::from_str(v_trim),
+            ) {
+                out_builder = out_builder.header(hn, hv);
+            }
+        }
+    }
+
+    if status_code != 101 {
+        return out_builder
+            .body(
+                Full::new(Bytes::from(leftover))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+    }
+
+    let enabled = !c.db.is_paused(&c.source_key);
+    let rid = if enabled {
+        c.db
+            .push(Record {
+                row: Row {
+                    ts: now(),
+                    method: "WS".into(),
+                    url: ws_url.clone(),
+                    source: c.source.clone(),
+                    status: 101,
+                    ms: start.elapsed().as_millis() as u64,
+                    protocol: "WebSocket".into(),
+                    note: "WebSocket 连接中…".into(),
+                    stream_state: "open".into(),
+                    ..Default::default()
+                },
+                request: Part {
+                    headers: req_headers,
+                    ..Default::default()
+                },
+                response: Part {
+                    headers: resp_headers,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .ok()
+    } else {
+        None
+    };
+
+    let upgrade = hyper::upgrade::on(&mut req);
+    let db = c.db.clone();
+    let cancel = c.token.clone();
+    tokio::spawn(async move {
+        let work = async {
+            let Ok(client_io) = upgrade.await else {
+                if let Some(id) = rid {
+                    let _ = db.update_stream_row(id, 101, start.elapsed().as_millis() as u64, 0, "WebSocket 升级失败", "closed", 0, None);
+                }
+                return;
+            };
+            let (mut cr, mut cw) = tokio::io::split(TokioIo::new(client_io));
+            let (mut ur, mut uw) = tokio::io::split(upstream);
+            if !leftover.is_empty() {
+                let _ = cw.write_all(&leftover).await;
+                let _ = cw.flush().await;
+            }
+            let seq = Arc::new(AtomicU64::new(0));
+            let total_bytes = Arc::new(AtomicU64::new(0));
+
+            let db_in = db.clone();
+            let seq_in = seq.clone();
+            let bytes_in = total_bytes.clone();
+            let c2s = async move {
+                while let Ok(Some((raw, opcode, payload))) = read_ws_frame(&mut cr).await {
+                    if uw.write_all(&raw).await.is_err() || uw.flush().await.is_err() {
+                        break;
+                    }
+                    if let Some(id) = rid {
+                        let s = seq_in.fetch_add(1, Ordering::Relaxed) + 1;
+                        let tot = bytes_in.fetch_add(payload.len() as u64, Ordering::Relaxed)
+                            + payload.len() as u64;
+                        let ev = ws_event_from_frame(s, "out", opcode, &payload);
+                        let _ = db_in.append_stream_event(id, &ev);
+                        let _ = db_in.update_stream_row(
+                            id,
+                            101,
+                            start.elapsed().as_millis() as u64,
+                            tot,
+                            &format!("WebSocket 连接中 · {s} 条消息"),
+                            "open",
+                            s,
+                            None,
+                        );
+                    }
+                    if opcode == 0x8 {
+                        break;
+                    }
+                }
+            };
+
+            let db_out = db.clone();
+            let seq_out = seq.clone();
+            let bytes_out = total_bytes.clone();
+            let s2c = async move {
+                while let Ok(Some((raw, opcode, payload))) = read_ws_frame(&mut ur).await {
+                    if cw.write_all(&raw).await.is_err() || cw.flush().await.is_err() {
+                        break;
+                    }
+                    if let Some(id) = rid {
+                        let s = seq_out.fetch_add(1, Ordering::Relaxed) + 1;
+                        let tot = bytes_out.fetch_add(payload.len() as u64, Ordering::Relaxed)
+                            + payload.len() as u64;
+                        let ev = ws_event_from_frame(s, "in", opcode, &payload);
+                        let _ = db_out.append_stream_event(id, &ev);
+                        let _ = db_out.update_stream_row(
+                            id,
+                            101,
+                            start.elapsed().as_millis() as u64,
+                            tot,
+                            &format!("WebSocket 连接中 · {s} 条消息"),
+                            "open",
+                            s,
+                            None,
+                        );
+                    }
+                    if opcode == 0x8 {
+                        break;
+                    }
+                }
+            };
+
+            tokio::select! {
+                _ = c2s => {}
+                _ = s2c => {}
+            }
+            if let Some(id) = rid {
+                let s = seq.load(Ordering::Relaxed);
+                let tot = total_bytes.load(Ordering::Relaxed);
+                let _ = db.update_stream_row(
+                    id,
+                    101,
+                    start.elapsed().as_millis() as u64,
+                    tot,
+                    &format!("WebSocket 已关闭 · {s} 条消息"),
+                    "closed",
+                    s,
+                    None,
+                );
+            }
+        };
+        tokio::select! { _ = cancel.cancelled() => {} _ = work => {} }
+    });
+
+    out_builder
+        .body(
+            Full::new(Bytes::new())
+                .map_err(|never| match never {})
+                .boxed_unsync(),
+        )
+        .unwrap()
 }
 fn apply_header_overrides(base: &mut Vec<(String, String)>, overrides: &[(String, String)]) {
     for (k, v) in overrides {
@@ -531,6 +1087,7 @@ async fn forward(req: Request<Incoming>, c: Context, url: String) -> Response<Ou
             text: m.body,
             truncated: false,
             bytes: body_bytes.len() as u64,
+            ..Default::default()
         };
         if enabled {
             c.db.record(r);
@@ -745,6 +1302,7 @@ async fn forward(req: Request<Incoming>, c: Context, url: String) -> Response<Ou
                 text: final_body,
                 truncated: false,
                 bytes: out_bytes.len() as u64,
+                ..Default::default()
             };
             if enabled {
                 c.db.record(r);
@@ -765,14 +1323,60 @@ async fn forward(req: Request<Incoming>, c: Context, url: String) -> Response<Ou
         }
     }
 
-    // 4. Default streaming fast-path
+    // 4. Live SSE (text/event-stream) branch
+    let is_sse = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
     let mut out = Response::builder().status(res.status());
     *out.headers_mut().unwrap() = clean(res.headers().clone());
+    if is_sse && enabled {
+        let status_u16 = r.row.status;
+        r.row.protocol = "SSE".into();
+        r.row.stream_state = "open".into();
+        r.row.note = "SSE 连接中…".into();
+        if let Ok(rid) = c.db.push(r.clone()) {
+            let mut sse = SseCapture {
+                db: c.db.clone(),
+                rid,
+                status: status_u16,
+                start,
+                total_bytes: 0,
+                seq: 0,
+                line_buf: String::new(),
+                cur_event: String::new(),
+                cur_data: Vec::new(),
+                preview: Vec::new(),
+                complete: false,
+            };
+            let mut stream = res.bytes_stream();
+            let stream = futures_util::stream::poll_fn(move |cx| {
+                use std::task::Poll;
+                match stream.poll_next_unpin(cx) {
+                    Poll::Ready(Some(Ok(b))) => {
+                        sse.feed(&b);
+                        Poll::Ready(Some(Ok(Frame::data(b))))
+                    }
+                    Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(std::io::Error::other(e)))),
+                    Poll::Ready(None) => {
+                        sse.complete = true;
+                        Poll::Ready(None)
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            });
+            return out.body(StreamBody::new(stream).boxed_unsync()).unwrap();
+        }
+    }
+
+    // 5. Default streaming fast-path (with spill-to-disk for large responses)
+    let spill = Preview::with_spill(&c.db);
     let mut cap = Capture {
         db: c.db,
         record: enabled.then_some(r),
         start,
-        out: Preview::default(),
+        out: spill,
         complete: p.method == Method::HEAD
             || res.content_length() == Some(0)
             || matches!(res.status().as_u16(), 204 | 304),

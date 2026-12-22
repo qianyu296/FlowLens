@@ -1,9 +1,19 @@
 export type Pair = [string, string];
+export interface StreamEvent {
+  seq: number;
+  ts: number;
+  dir: string;
+  kind: string;
+  event: string;
+  text: string;
+  bytes: number;
+}
 export interface Part {
   headers: Pair[];
   text: string;
   truncated: boolean;
   bytes: number;
+  blob_path?: string;
 }
 export interface Row {
   id: number;
@@ -19,12 +29,15 @@ export interface Row {
   star: boolean;
   business: string;
   modified?: string;
+  stream_state?: string;
+  event_count?: number;
 }
 export interface Entry {
   row: Row;
   request: Part;
   response: Part;
   original?: Part | null;
+  events?: StreamEvent[];
 }
 const part = (): Part => ({
   headers: [],
@@ -150,6 +163,7 @@ export const masked = (r: Entry): Entry => ({
   request: maskedPart(r.request),
   response: maskedPart(r.response),
   original: r.original ? maskedPart(r.original) : undefined,
+  events: r.events,
 });
 export function curl(input: Entry) {
   const r = masked(input);

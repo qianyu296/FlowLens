@@ -66,12 +66,15 @@ import {
   Pencil,
   Bookmark,
   ArrowLeftRight,
+  BarChart3,
+  FolderSearch,
 } from "lucide-react";
 import {
   type Entry,
   type Pair,
   type View,
   type Row,
+  type StreamEvent,
   view,
   blank,
   masked,
@@ -124,6 +127,45 @@ type CliInfo = {
   in_path: boolean;
   mcp_config: string;
 };
+type CapacityConfig = {
+  max_records: number;
+  max_disk_mb: number;
+  retention_days: number;
+  spill_large: boolean;
+};
+type StorageStats = {
+  live_count: number;
+  saved_sessions: number;
+  saved_rows: number;
+  db_bytes: number;
+  blobs_bytes: number;
+  blobs_count: number;
+  total_bytes: number;
+  max_disk_bytes: number;
+  over_capacity: boolean;
+  expired_sessions: number;
+  warning: string;
+};
+type BucketStat = {
+  name: string;
+  count: number;
+  errors: number;
+  bytes: number;
+  avg_ms: number;
+};
+type TrafficStats = {
+  total: number;
+  errors: number;
+  business_errors: number;
+  total_bytes: number;
+  avg_ms: number;
+  sse_total: number;
+  ws_total: number;
+  active_streams: number;
+  large_spilled: number;
+  by_source: BucketStat[];
+  top_domains: BucketStat[];
+};
 type PendingItem = { key: string; label: string; reason: string };
 type ActiveDevice = {
   name: string;
@@ -155,6 +197,7 @@ type Runtime = {
   cert: CertState;
   pending_breaks?: PendingBreak[];
   rules_active?: number;
+  storage?: StorageStats;
 };
 type Instance = { index: number; name: string; port: number; android: string };
 type Rule = {
@@ -267,11 +310,13 @@ function Block({
   res = false,
   copy,
   expand,
+  revealBlob,
 }: {
   r: Entry;
   res?: boolean;
   copy: (s: string) => void;
   expand: (s: string) => void;
+  revealBlob?: (path: string) => void;
 }) {
   const [idx, tab] = state(0),
     p = res ? r.response : r.request,
@@ -328,7 +373,29 @@ function Block({
           业务失败 · {row.business}
         </div>
       )}
-      {p.truncated && <div className="alert">正文已截断或非文本，仅供预览</div>}
+      {p.blob_path ? (
+        <div className="alert">
+          <span className="grow ellipsis" title={p.blob_path}>
+            大响应已落盘（{bytes(p.bytes)}）· {p.blob_path}
+          </span>
+          <div className="flex">
+            {revealBlob && (
+              <button
+                className="border"
+                onClick={() => revealBlob(p.blob_path!)}
+              >
+                <FolderSearch />
+                定位文件
+              </button>
+            )}
+            <button className="border" onClick={() => copy(p.blob_path!)}>
+              复制路径
+            </button>
+          </div>
+        </div>
+      ) : (
+        p.truncated && <div className="alert">正文已截断或非文本，仅供预览</div>
+      )}
       <div className="tabs">
         {[title + "体", title + "头", res ? "耗时" : "查询参数", "文本"].map(
           (label, i) => (
@@ -474,7 +541,16 @@ export default function App() {
     [comparePair, setComparePair] = state<[Entry, Entry] | null>(null),
     [diffTab, setDiffTab] = state(0),
     [ruleset, setRuleset] = state<Ruleset>(emptyRuleset),
-    [canRollback, setCanRollback] = state(false);
+    [canRollback, setCanRollback] = state(false),
+    [capConfig, setCapConfig] = state<CapacityConfig>({
+      max_records: 100000,
+      max_disk_mb: 512,
+      retention_days: 7,
+      spill_large: true,
+    }),
+    [tStats, setTStats] = state<TrafficStats | null>(null),
+    [streamTab, setStreamTab] = state(0),
+    [streamDir, setStreamDir] = state<"all" | "in" | "out">("all");
   const [rate, setRate] = state<number[]>([]),
     box = ref<HTMLDivElement>(null),
     input = ref<HTMLInputElement>(null),
@@ -551,14 +627,40 @@ export default function App() {
       let delay = live.current ? 500 : 2500;
       try {
         const stamp = epoch.current;
-        const data = await invoke<Row[]>("rows", { after: cursor.current });
+        const [data, openStreams] = await Promise.all([
+          invoke<Row[]>("rows", { after: cursor.current }),
+          invoke<Row[]>("active_streams").catch(() => [] as Row[]),
+        ]);
         if (quit) return;
-        if (stamp === epoch.current && data.length) {
-          cursor.current = data.at(-1)!.id;
+        if (
+          stamp === epoch.current &&
+          (data.length ||
+            openStreams.length ||
+            latest.current.some((r) => r.stream_state === "open"))
+        ) {
+          if (data.length) {
+            cursor.current = data.at(-1)!.id;
+            volume += data.reduce((s, r) => s + r.size, 0);
+            if (data.length === 1000) delay = 20;
+          }
           const incoming = data.map(view).reverse();
-          volume += data.reduce((s, r) => s + r.size, 0);
-          setList((old) => incoming.concat(old).slice(0, 100000));
-          if (data.length === 1000) delay = 20;
+          const openMap = new Map(openStreams.map((r) => [r.id, view(r)]));
+          const closedIds = latest.current
+            .filter((r) => r.stream_state === "open" && !openMap.has(r.id))
+            .map((r) => r.id);
+          const closedUpdates = new Map<number, View>();
+          for (const cid of closedIds.slice(0, 10)) {
+            const d = await getDetail(cid).catch(() => null);
+            if (d) closedUpdates.set(cid, view(d.row));
+          }
+          setList((old) => {
+            const merged = incoming.concat(old).slice(0, 100000);
+            if (!openMap.size && !closedUpdates.size) return merged;
+            return merged.map(
+              (item) =>
+                openMap.get(item.id) || closedUpdates.get(item.id) || item,
+            );
+          });
         }
         if (Date.now() - last >= 1000 && (volume || had)) {
           const val = (volume * 1000) / (Date.now() - last);
@@ -691,16 +793,48 @@ export default function App() {
     let done = false;
     showAll(false);
     setDetail(undefined);
-    if (current)
-      getDetail(current.id)
+    setStreamTab(0);
+    setStreamDir("all");
+    let seq = 0;
+    let pollTimer = 0;
+    const id = current?.id;
+    const isStream =
+      current?.protocol === "SSE" || current?.protocol === "WebSocket";
+    if (id) {
+      getDetail(id)
         .then((d) => {
-          if (!done) setDetail(d);
+          if (done) return;
+          setDetail(d);
+          seq = d.events?.at(-1)?.seq || 0;
+          if (isStream && d.row.stream_state === "open") {
+            const pollEvents = async () => {
+              if (done) return;
+              try {
+                const more = await invoke<StreamEvent[]>("stream_events", {
+                  id,
+                  afterSeq: seq,
+                });
+                if (!done && more.length) {
+                  seq = more.at(-1)!.seq;
+                  setDetail((old) =>
+                    old && old.row.id === id
+                      ? { ...old, events: [...(old.events || []), ...more] }
+                      : old,
+                  );
+                }
+              } catch {}
+              if (!done) pollTimer = window.setTimeout(pollEvents, 900);
+            };
+            pollTimer = window.setTimeout(pollEvents, 900);
+          }
         })
         .catch((e) => {
           if (!done) alertUser(String(e));
         });
+    }
     return () => {
       done = true;
+      clearTimeout(pollTimer);
     };
   }, [current?.id]);
   effect(() => {
@@ -881,6 +1015,9 @@ export default function App() {
     invoke<CliInfo>("cli_info")
       .then(setCli)
       .catch(() => {});
+    invoke<CapacityConfig>("get_capacity")
+      .then(setCapConfig)
+      .catch(() => {});
   }
   const parsePatterns = (s: string) =>
     s
@@ -917,12 +1054,15 @@ export default function App() {
             }
           : rt.tls;
       await invoke("configure", { rule: picked, tls });
+      if (dialog === "设置") {
+        await invoke("save_capacity", { config: capConfig });
+      }
       localStorage.rule = JSON.stringify(picked);
       localStorage.limit = String(limit);
       const s = await status();
       syncTlsDraft(s.tls);
       open("");
-      alertUser("设置已应用到新连接");
+      alertUser("设置已应用并保存");
     });
   }
   function quickTls(action: "include" | "bypass", pattern: string) {
@@ -1155,6 +1295,32 @@ export default function App() {
       );
     });
   }
+  function openTrafficStats() {
+    task(async () => {
+      const stats = await invoke<TrafficStats>("traffic_stats");
+      setTStats(stats);
+      await status();
+      open("流量统计");
+    });
+  }
+  function cleanupBlobsNow() {
+    task(async () => {
+      await invoke("cleanup_blobs");
+      await status();
+      alertUser("已清理不再被引用的临时大文件");
+    });
+  }
+  function revealBlob(path: string) {
+    task(async () => {
+      await invoke("reveal_blob", { path });
+    });
+  }
+  const fmtBytes = (n: number) =>
+    n >= 1048576
+      ? (n / 1048576).toFixed(2) + " MB"
+      : n >= 1024
+        ? (n / 1024).toFixed(1) + " KB"
+        : n + " B";
   const [prepared, prepare] = state<ReturnType<typeof harEntry>[]>([]);
   const [preview, page] = state(0);
   effect(() => {
@@ -1190,7 +1356,7 @@ export default function App() {
           text: JSON.stringify({
             log: {
               version: "1.2",
-              creator: { name: "FlowLens", version: "0.3.0" },
+              creator: { name: "FlowLens", version: "0.4.0" },
               entries: prepared,
             },
           }),
@@ -1317,6 +1483,10 @@ export default function App() {
               断点命中 ({rt.pending_breaks!.length})
             </button>
           )}
+          <button onClick={openTrafficStats}>
+            <BarChart3 />
+            流量统计
+          </button>
           <button onClick={history}>
             <History />
             历史记录
@@ -1636,6 +1806,11 @@ export default function App() {
                         <span className="path ellipsis">{r.path}</span>
                         <span className="sub">
                           {r.method === "CONNECT" ? r.note : r.host}
+                          {r.stream_state === "open"
+                            ? ` · 长连接(${r.event_count || 0})`
+                            : r.event_count
+                              ? ` · ${r.event_count}条事件`
+                              : ""}
                         </span>
                       </div>
                       <span
@@ -1740,7 +1915,10 @@ export default function App() {
                     </Btn>
                     <button
                       className="border"
-                      disabled={show.request.truncated}
+                      disabled={
+                        show.request.truncated ||
+                        current.protocol === "WebSocket"
+                      }
                       onClick={() => replay(detail)}
                     >
                       <Send />
@@ -1767,6 +1945,14 @@ export default function App() {
                   {aliasOf(current.source)}
                 </span>
                 <span>{current.protocol}</span>
+                {current.stream_state && (
+                  <span>
+                    {current.stream_state === "open"
+                      ? "长连接进行中"
+                      : "长连接已关闭"}{" "}
+                    · {current.event_count || show.events?.length || 0} 条消息
+                  </span>
+                )}
                 <span className="flex">
                   <Clock3 />
                   {ms(current.ms)}
@@ -1803,22 +1989,140 @@ export default function App() {
                 <div className={skin.end}>{current.note}</div>
               )}
               {current.method !== "CONNECT" ? (
-                <div className="duo">
-                  {[false, true].map((res) => (
-                    <Block
-                      key={String(res)}
-                      {...{
-                        r: show,
-                        res,
-                        copy,
-                        expand: (s) => {
-                          expand(s);
-                          open("查看内容");
-                        },
-                      }}
-                    />
-                  ))}
-                </div>
+                current.protocol === "SSE" ||
+                current.protocol === "WebSocket" ? (
+                  <>
+                    <div
+                      className="between"
+                      style={{ marginBottom: 8, gap: 8, flexWrap: "wrap" }}
+                    >
+                      <div className="flex">
+                        <button
+                          className={streamTab === 0 ? "primary" : "border"}
+                          onClick={() => setStreamTab(0)}
+                        >
+                          消息流 ({show.events?.length || 0})
+                        </button>
+                        <button
+                          className={streamTab === 1 ? "primary" : "border"}
+                          onClick={() => setStreamTab(1)}
+                        >
+                          请求 / 响应头
+                        </button>
+                      </div>
+                      {streamTab === 0 && (
+                        <div className="flex">
+                          {(["all", "in", "out"] as const).map((dir) => (
+                            <button
+                              key={dir}
+                              className={
+                                streamDir === dir ? "primary" : "border"
+                              }
+                              onClick={() => setStreamDir(dir)}
+                            >
+                              {dir === "all"
+                                ? "全部"
+                                : dir === "in"
+                                  ? "↓ 接收"
+                                  : "↑ 发送"}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    {streamTab === 0 ? (
+                      <div className={skin.streamList}>
+                        {(show.events || [])
+                          .filter(
+                            (ev) => streamDir === "all" || ev.dir === streamDir,
+                          )
+                          .map((ev) => (
+                            <div key={ev.seq} className={skin.streamRow}>
+                              <span>#{ev.seq}</span>
+                              <span>
+                                {ev.dir === "out" ? "↑ 发送" : "↓ 接收"}
+                                <br />
+                                <small>{ev.kind}</small>
+                              </span>
+                              <span>
+                                {new Date(ev.ts).toLocaleTimeString()}
+                                {ev.event && (
+                                  <>
+                                    <br />
+                                    <small>{ev.event}</small>
+                                  </>
+                                )}
+                              </span>
+                              <div className={skin.streamMsg}>
+                                {ev.text.length > 2000
+                                  ? ev.text.slice(0, 2000) + "…"
+                                  : ev.text || "(空帧)"}
+                              </div>
+                              <div className="flex">
+                                <Btn label="复制" act={() => copy(ev.text)}>
+                                  <Copy />
+                                </Btn>
+                                <Btn
+                                  label="展开"
+                                  act={() => {
+                                    expand(ev.text);
+                                    open("查看内容");
+                                  }}
+                                >
+                                  <Maximize2 />
+                                </Btn>
+                              </div>
+                            </div>
+                          ))}
+                        {!(show.events || []).filter(
+                          (ev) => streamDir === "all" || ev.dir === streamDir,
+                        ).length && (
+                          <div className="empty">
+                            {current.stream_state === "open"
+                              ? "连接进行中，等待实时消息…"
+                              : "暂无消息帧记录"}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="duo">
+                        {[false, true].map((res) => (
+                          <Block
+                            key={String(res)}
+                            {...{
+                              r: show,
+                              res,
+                              copy,
+                              revealBlob,
+                              expand: (s) => {
+                                expand(s);
+                                open("查看内容");
+                              },
+                            }}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="duo">
+                    {[false, true].map((res) => (
+                      <Block
+                        key={String(res)}
+                        {...{
+                          r: show,
+                          res,
+                          copy,
+                          revealBlob,
+                          expand: (s) => {
+                            expand(s);
+                            open("查看内容");
+                          },
+                        }}
+                      />
+                    ))}
+                  </div>
+                )
               ) : (
                 (() => {
                   const connectHost = hostnameOf(current.url);
@@ -1978,6 +2282,15 @@ export default function App() {
               : "查看提醒"}
           </button>
         )}
+        {rt.storage?.warning && (
+          <button
+            className="bad"
+            onClick={openSettings}
+            title={rt.storage.warning}
+          >
+            存储超限
+          </button>
+        )}
         <span className="grow" />
         <span>
           已显示 {visible.length} / {list.length} 条
@@ -1985,7 +2298,7 @@ export default function App() {
         <span className="sep" />
         <button onClick={openSettings}>
           {update?.has_update && <span className={skin.inlineDot} />}
-          FlowLens 0.3.0{update?.has_update ? " · 有更新" : ""}
+          FlowLens 0.4.0{update?.has_update ? " · 有更新" : ""}
         </button>
       </footer>
       {note && !dialog && <div id="toast">{note}</div>}
@@ -2001,6 +2314,7 @@ export default function App() {
             "请求对比",
             "规则",
             "断点拦截",
+            "流量统计",
           ].includes(dialog)}
         >
           {dialog === "接入设备" && (
@@ -2428,7 +2742,7 @@ export default function App() {
                 <span>
                   <b>
                     {update?.has_update && <span className={skin.inlineDot} />}
-                    FlowLens v{update?.current_version || "0.3.0"}
+                    FlowLens v{update?.current_version || "0.4.0"}
                     {update?.current_commit &&
                     update.current_commit !== "unknown"
                       ? ` · ${update.current_commit}`
@@ -2510,6 +2824,92 @@ export default function App() {
                   </div>
                 </div>
               )}
+              <h3 style={{ marginTop: 14 }}>存储与容量</h3>
+              {rt.storage && (
+                <div
+                  className={
+                    rt.storage.warning ? "alert warning" : "emucard between"
+                  }
+                  style={{ marginBottom: 8 }}
+                >
+                  <span>
+                    实时记录 {rt.storage.live_count} 条 · 已存会话{" "}
+                    {rt.storage.saved_sessions} 个（{rt.storage.saved_rows}{" "}
+                    条）· 磁盘占用 {fmtBytes(rt.storage.total_bytes)} /{" "}
+                    {fmtBytes(rt.storage.max_disk_bytes)}
+                    {rt.storage.warning ? ` · ${rt.storage.warning}` : ""}
+                  </span>
+                  <button
+                    className="border"
+                    disabled={busy}
+                    onClick={cleanupBlobsNow}
+                  >
+                    清理孤立临时文件
+                  </button>
+                </div>
+              )}
+              <div className="field">
+                <label>实时列表上限（条数）</label>
+                <input
+                  type="number"
+                  min={200}
+                  max={50000}
+                  value={capConfig.max_records}
+                  onChange={(e) =>
+                    setCapConfig((c) => ({
+                      ...c,
+                      max_records: Math.max(
+                        200,
+                        Number(e.target.value) || 3000,
+                      ),
+                    }))
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>磁盘容量告警阈值（MB）</label>
+                <input
+                  type="number"
+                  min={32}
+                  max={10240}
+                  value={capConfig.max_disk_mb}
+                  onChange={(e) =>
+                    setCapConfig((c) => ({
+                      ...c,
+                      max_disk_mb: Math.max(32, Number(e.target.value) || 512),
+                    }))
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>历史保留天数（超期提醒，0 为不提醒）</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={3650}
+                  value={capConfig.retention_days}
+                  onChange={(e) =>
+                    setCapConfig((c) => ({
+                      ...c,
+                      retention_days: Math.max(0, Number(e.target.value) || 0),
+                    }))
+                  }
+                />
+              </div>
+              <label className={skin.checkRow}>
+                <input
+                  type="checkbox"
+                  checked={capConfig.spill_large}
+                  onChange={(e) =>
+                    setCapConfig((c) => ({
+                      ...c,
+                      spill_large: e.target.checked,
+                    }))
+                  }
+                />
+                大响应体（&gt; 512
+                KiB）落盘保存，支持一键定位文件（手动保存的历史快照永远不会被自动删除）
+              </label>
               <div className="action">
                 <button className="primary" disabled={busy} onClick={configure}>
                   应用并保存
@@ -2908,8 +3308,13 @@ export default function App() {
           {dialog === "历史记录" && (
             <>
               <p>
-                保存所有设备的当前会话，包括未脱敏的正文与请求头。请妥善保护本机数据。
+                保存所有设备的当前会话，包括未脱敏的正文与请求头。请妥善保护本机数据。手动保存的快照永远不会被自动静默删除。
               </p>
+              {rt.storage?.warning && (
+                <div className="alert warning">
+                  <span>{rt.storage.warning}</span>
+                </div>
+              )}
               <div className="flex">
                 <input
                   aria-label="会话名"
@@ -2928,52 +3333,170 @@ export default function App() {
                 </button>
               </div>
               {saved.length ? (
-                saved.map(([id, n, total]) => (
-                  <div className="kv" key={id}>
-                    <span className="ellipsis">
-                      {n}
-                      <br />
-                      <small>
-                        {total} 条 · {new Date(id).toLocaleString()}
-                      </small>
-                    </span>
-                    <div className="flex">
-                      <button
-                        className="border"
-                        onClick={() =>
-                          task(async () => {
-                            if (
-                              list.length &&
-                              !(await confirmAction(
-                                "用此会话替换当前临时记录？",
-                              ))
-                            )
-                              return;
-                            await session("load", id);
-                            reload();
-                            open("");
-                          })
-                        }
-                      >
-                        打开
-                      </button>
-                      <Btn
-                        label="删除已保存会话"
-                        act={() =>
-                          task(async () => {
-                            if (await confirmAction("永久删除该会话？"))
-                              setSaved(await session("remove", id));
-                          })
-                        }
-                      >
-                        <Trash2 />
-                      </Btn>
+                saved.map(([id, n, total]) => {
+                  const expired =
+                    capConfig.retention_days > 0 &&
+                    Date.now() - id > capConfig.retention_days * 86400000;
+                  return (
+                    <div className="kv" key={id}>
+                      <span className="ellipsis">
+                        {n}
+                        <br />
+                        <small>
+                          {total} 条 · {new Date(id).toLocaleString()}
+                          {expired ? " · 已超保留期（需手动清理）" : ""}
+                        </small>
+                      </span>
+                      <div className="flex">
+                        <button
+                          className="border"
+                          onClick={() =>
+                            task(async () => {
+                              if (
+                                list.length &&
+                                !(await confirmAction(
+                                  "用此会话替换当前临时记录？",
+                                ))
+                              )
+                                return;
+                              await session("load", id);
+                              reload();
+                              open("");
+                            })
+                          }
+                        >
+                          打开
+                        </button>
+                        <Btn
+                          label="删除已保存会话"
+                          act={() =>
+                            task(async () => {
+                              if (await confirmAction("永久删除该会话？"))
+                                setSaved(await session("remove", id));
+                            })
+                          }
+                        >
+                          <Trash2 />
+                        </Btn>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               ) : (
                 <div className="empty">暂无已保存的会话</div>
               )}
+            </>
+          )}
+          {dialog === "流量统计" && tStats && (
+            <>
+              <div className={skin.statsGrid}>
+                <div className={skin.statBox}>
+                  <small>总请求数</small>
+                  <b>{tStats.total}</b>
+                </div>
+                <div className={skin.statBox}>
+                  <small>失败 / 业务异常</small>
+                  <b>
+                    {tStats.errors} / {tStats.business_errors}
+                  </b>
+                </div>
+                <div className={skin.statBox}>
+                  <small>平均耗时</small>
+                  <b>{ms(tStats.avg_ms)}</b>
+                </div>
+                <div className={skin.statBox}>
+                  <small>传输总流量</small>
+                  <b>{fmtBytes(tStats.total_bytes)}</b>
+                </div>
+                <div className={skin.statBox}>
+                  <small>SSE / WS 长连接</small>
+                  <b>
+                    {tStats.sse_total} / {tStats.ws_total} (活跃{" "}
+                    {tStats.active_streams})
+                  </b>
+                </div>
+                <div className={skin.statBox}>
+                  <small>大文件落盘数</small>
+                  <b>{tStats.large_spilled}</b>
+                </div>
+              </div>
+              {rt.storage && (
+                <div
+                  className={
+                    rt.storage.warning ? "alert warning" : "emucard between"
+                  }
+                  style={{ marginBottom: 12 }}
+                >
+                  <span>
+                    <b>磁盘占用</b>：{fmtBytes(rt.storage.total_bytes)} /{" "}
+                    {fmtBytes(rt.storage.max_disk_bytes)} · 临时大文件{" "}
+                    {rt.storage.blobs_count} 个（
+                    {fmtBytes(rt.storage.blobs_bytes)}）
+                    {rt.storage.warning ? ` · ${rt.storage.warning}` : ""}
+                  </span>
+                  <button
+                    className="border"
+                    disabled={busy}
+                    onClick={cleanupBlobsNow}
+                  >
+                    清理孤立临时文件
+                  </button>
+                </div>
+              )}
+              <h3>按来源分布</h3>
+              <div className={skin.diffTable} style={{ marginBottom: 12 }}>
+                <div className={`${skin.diffRow} ${skin.diffHead}`}>
+                  <span>来源</span>
+                  <span>请求数</span>
+                  <span>错误数</span>
+                  <span>流量 / 均值</span>
+                </div>
+                {tStats.by_source.length ? (
+                  tStats.by_source.map((b) => (
+                    <div key={b.name} className={skin.diffRow}>
+                      <span>{aliasOf(b.name)}</span>
+                      <span>{b.count}</span>
+                      <span>{b.errors}</span>
+                      <span>
+                        {fmtBytes(b.bytes)} · {ms(b.avg_ms)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="empty">暂无数据</div>
+                )}
+              </div>
+              <h3>热点域名（点击筛选）</h3>
+              <div className={skin.diffTable}>
+                <div className={`${skin.diffRow} ${skin.diffHead}`}>
+                  <span>域名</span>
+                  <span>请求数</span>
+                  <span>错误数</span>
+                  <span>流量 / 均值</span>
+                </div>
+                {tStats.top_domains.length ? (
+                  tStats.top_domains.map((d) => (
+                    <div
+                      key={d.name}
+                      className={skin.diffRow}
+                      style={{ cursor: "pointer" }}
+                      onClick={() => {
+                        domain(d.name);
+                        open("");
+                      }}
+                    >
+                      <code>{d.name}</code>
+                      <span>{d.count}</span>
+                      <span>{d.errors}</span>
+                      <span>
+                        {fmtBytes(d.bytes)} · {ms(d.avg_ms)}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="empty">暂无数据</div>
+                )}
+              </div>
             </>
           )}
           {dialog === "预览脱敏 HAR" && prepared.length > 0 && (

@@ -277,6 +277,10 @@ async fn handle(req: Request<Incoming>, c: Ctx) -> Result<Response<Full<Bytes>>,
             .map_err(err)
             .and_then(|r| r)
             .map(|list| json!({ "instances": list })),
+        (Method::GET, "/v1/stats") => Ok(json!({
+            "traffic": c.db.traffic_stats(),
+            "storage": c.db.storage_stats()
+        })),
         (Method::POST, "/v1/device") => match read_json::<DeviceReq>(req).await {
             Ok(r) => handle_device(&c, r).await,
             Err(e) => Err(e),

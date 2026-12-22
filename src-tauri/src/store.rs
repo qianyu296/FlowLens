@@ -20,11 +20,25 @@ pub fn now() -> u64 {
 }
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
+pub struct StreamEvent {
+    pub seq: u64,
+    pub ts: u64,
+    /// "in" | "out" | "meta"
+    pub dir: String,
+    /// "sse" | "ws-text" | "ws-bin" | "ws-close" | "ws-ping" | "ws-pong"
+    pub kind: String,
+    pub event: String,
+    pub text: String,
+    pub bytes: u64,
+}
+#[derive(Default, Serialize, Deserialize, Clone, Debug)]
+#[serde(default)]
 pub struct Part {
     pub headers: Vec<(String, String)>,
     pub text: String,
     pub truncated: bool,
     pub bytes: u64,
+    pub blob_path: String,
 }
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -42,6 +56,8 @@ pub struct Row {
     pub star: bool,
     pub business: String,
     pub modified: String,
+    pub stream_state: String,
+    pub event_count: u64,
 }
 #[derive(Default, Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -50,6 +66,7 @@ pub struct Record {
     pub request: Part,
     pub response: Part,
     pub original: Option<Box<Part>>,
+    pub events: Vec<StreamEvent>,
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -432,8 +449,88 @@ impl Default for BreakDecision {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct CapacityConfig {
+    pub max_records: usize,
+    pub max_disk_mb: u64,
+    pub retention_days: u64,
+    pub spill_large: bool,
+}
+impl Default for CapacityConfig {
+    fn default() -> Self {
+        Self {
+            max_records: 100_000,
+            max_disk_mb: 512,
+            retention_days: 7,
+            spill_large: true,
+        }
+    }
+}
+impl CapacityConfig {
+    pub fn normalized(mut self) -> Self {
+        self.max_records = self.max_records.clamp(500, 200_000);
+        self.max_disk_mb = self.max_disk_mb.clamp(32, 10_240);
+        self.retention_days = self.retention_days.clamp(1, 365);
+        self
+    }
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join("capacity-config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Self>(&s).ok())
+            .map(Self::normalized)
+            .unwrap_or_default()
+    }
+    pub fn save(&self, dir: &Path) -> Res<()> {
+        let data = serde_json::to_string_pretty(self).map_err(err)?;
+        std::fs::write(dir.join("capacity-config.json"), data).map_err(err)
+    }
+}
+
+#[derive(Default, Serialize, Clone, Debug)]
+pub struct StorageStats {
+    pub live_count: usize,
+    pub saved_sessions: usize,
+    pub saved_rows: usize,
+    pub db_bytes: u64,
+    pub blobs_bytes: u64,
+    pub blobs_count: usize,
+    pub total_bytes: u64,
+    pub max_disk_bytes: u64,
+    pub over_capacity: bool,
+    pub expired_sessions: usize,
+    pub warning: String,
+}
+
+#[derive(Default, Serialize, Clone, Debug)]
+pub struct BucketStat {
+    pub name: String,
+    pub count: usize,
+    pub errors: usize,
+    pub bytes: u64,
+    pub avg_ms: u64,
+}
+
+#[derive(Default, Serialize, Clone, Debug)]
+pub struct TrafficStats {
+    pub total: usize,
+    pub errors: usize,
+    pub business_errors: usize,
+    pub total_bytes: u64,
+    pub avg_ms: u64,
+    pub sse_total: usize,
+    pub ws_total: usize,
+    pub active_streams: usize,
+    pub large_spilled: usize,
+    pub by_source: Vec<BucketStat>,
+    pub top_domains: Vec<BucketStat>,
+}
+
 pub struct Store {
     db: Mutex<Connection>,
+    pub db_path: Option<std::path::PathBuf>,
+    pub spill_dir: Option<std::path::PathBuf>,
+    pub capacity: RwLock<CapacityConfig>,
     pub paused: AtomicBool,
     pub paused_sources: RwLock<std::collections::HashSet<String>>,
     pub rule: RwLock<Rule>,
@@ -451,16 +548,30 @@ pub struct Store {
 }
 impl Store {
     pub fn new(path: impl AsRef<Path>) -> Res<Arc<Self>> {
-        let db = Connection::open(path).map_err(err)?;
+        let p = path.as_ref();
+        let db_path = (p != Path::new(":memory:")).then(|| p.to_path_buf());
+        let spill_dir = db_path
+            .as_ref()
+            .and_then(|d| d.parent())
+            .map(|dir| dir.join("blobs"));
+        if let Some(ref sd) = spill_dir {
+            let _ = std::fs::create_dir_all(sd);
+        }
+        let db = Connection::open(p).map_err(err)?;
         db.execute_batch(
             "PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-4096;
  CREATE TEMP TABLE live(id INTEGER PRIMARY KEY AUTOINCREMENT,summary TEXT, body TEXT);
+ CREATE TEMP TABLE stream_events(rid INTEGER, seq INTEGER, data TEXT);
+ CREATE INDEX IF NOT EXISTS stream_events_rid ON stream_events(rid, seq);
  CREATE TABLE IF NOT EXISTS saved(sid INTEGER, name TEXT, summary TEXT, body TEXT);
  CREATE INDEX IF NOT EXISTS session_id ON saved(sid);",
         )
         .map_err(err)?;
         Ok(Arc::new(Self {
             db: Mutex::new(db),
+            db_path,
+            spill_dir,
+            capacity: Default::default(),
             paused: AtomicBool::new(false),
             paused_sources: Default::default(),
             rule: Default::default(),
@@ -472,6 +583,7 @@ impl Store {
             error: Default::default(),
         }))
     }
+    pub fn set_spill_dir(&self, _unused: &Path) {}
     pub fn pause(&self, v: bool) {
         self.paused.store(v, Ordering::Release)
     }
@@ -535,6 +647,7 @@ impl Store {
             .check_business(&r)
             .or_else(|| self.rule.read().unwrap().check(&r));
         r.row.business = biz.unwrap_or_default();
+        let max_records = self.capacity.read().unwrap().max_records as i64;
         let db = self.db.lock().unwrap();
         db.execute(
             "INSERT INTO live(summary,body) VALUES(?1,?2)",
@@ -545,9 +658,23 @@ impl Store {
         )
         .map_err(err)?;
         let id = db.last_insert_rowid();
-        if id % 100 == 0 {
-            db.execute("DELETE FROM live WHERE id<=?1", [id - 100000])
+        if !r.events.is_empty() {
+            let mut stmt = db
+                .prepare("INSERT INTO stream_events(rid,seq,data) VALUES(?1,?2,?3)")
                 .map_err(err)?;
+            for ev in &r.events {
+                stmt.execute(params![id, ev.seq as i64, serde_json::to_string(ev).map_err(err)?])
+                    .map_err(err)?;
+            }
+        }
+        if id % 100 == 0 && id > max_records {
+            let cutoff = id - max_records;
+            db.execute("DELETE FROM stream_events WHERE rid<=?1", [cutoff])
+                .map_err(err)?;
+            db.execute("DELETE FROM live WHERE id<=?1", [cutoff])
+                .map_err(err)?;
+            drop(db);
+            self.prune_orphan_blobs();
         }
         Ok(id)
     }
@@ -555,6 +682,71 @@ impl Store {
         if let Err(e) = self.push(r) {
             *self.error.lock().unwrap() = e
         }
+    }
+    pub fn append_stream_event(&self, id: i64, ev: &StreamEvent) -> Res<()> {
+        let db = self.db.lock().unwrap();
+        if ev.seq <= 5000 {
+            db.execute(
+                "INSERT INTO stream_events(rid,seq,data) VALUES(?1,?2,?3)",
+                params![id, ev.seq as i64, serde_json::to_string(ev).map_err(err)?],
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+    pub fn update_stream_row(
+        &self,
+        id: i64,
+        status: u16,
+        ms: u64,
+        size: u64,
+        note: &str,
+        stream_state: &str,
+        event_count: u64,
+        response_text: Option<&str>,
+    ) -> Res<()> {
+        let db = self.db.lock().unwrap();
+        let body_str: String = db
+            .query_row("SELECT body FROM live WHERE id=?", [id], |r| r.get(0))
+            .map_err(err)?;
+        let mut rec: Record = serde_json::from_str(&body_str).map_err(err)?;
+        if status > 0 {
+            rec.row.status = status;
+        }
+        rec.row.ms = ms;
+        rec.row.size = size;
+        rec.row.note = note.to_string();
+        rec.row.stream_state = stream_state.to_string();
+        rec.row.event_count = event_count;
+        if let Some(txt) = response_text {
+            rec.response.text = txt.to_string();
+            rec.response.bytes = size;
+        }
+        db.execute(
+            "UPDATE live SET summary=?1, body=?2 WHERE id=?3",
+            params![
+                serde_json::to_string(&rec.row).map_err(err)?,
+                serde_json::to_string(&rec).map_err(err)?,
+                id
+            ],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+    pub fn active_streams(&self) -> Res<Vec<Row>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT id,summary FROM live WHERE json_extract(summary,'$.stream_state')='open' ORDER BY id DESC LIMIT 100")
+            .map_err(err)?;
+        let mut it = stmt.query([]).map_err(err)?;
+        let mut v = vec![];
+        while let Some(row) = it.next().map_err(err)? {
+            let mut r: Row =
+                serde_json::from_str(&row.get::<_, String>(1).map_err(err)?).map_err(err)?;
+            r.id = row.get(0).map_err(err)?;
+            v.push(r);
+        }
+        Ok(v)
     }
     pub fn list(&self, after: i64) -> Res<Vec<Row>> {
         let db = self.db.lock().unwrap();
@@ -572,19 +764,43 @@ impl Store {
         Ok(v)
     }
     pub fn detail(&self, id: i64) -> Res<Record> {
+        let db = self.db.lock().unwrap();
         let mut r: Record = serde_json::from_str(
-            &self
-                .db
-                .lock()
-                .unwrap()
-                .query_row("SELECT body FROM live WHERE id=?", [id], |r| {
-                    r.get::<_, String>(0)
-                })
-                .map_err(err)?,
+            &db.query_row("SELECT body FROM live WHERE id=?", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(err)?,
         )
         .map_err(err)?;
         r.row.id = id;
+        let mut stmt = db
+            .prepare("SELECT data FROM stream_events WHERE rid=?1 ORDER BY seq ASC LIMIT 5000")
+            .map_err(err)?;
+        let mut it = stmt.query([id]).map_err(err)?;
+        let mut events = Vec::new();
+        while let Some(row) = it.next().map_err(err)? {
+            if let Ok(ev) = serde_json::from_str::<StreamEvent>(&row.get::<_, String>(0).map_err(err)?) {
+                events.push(ev);
+            }
+        }
+        if !events.is_empty() {
+            r.events = events;
+        }
         Ok(r)
+    }
+    pub fn stream_events(&self, id: i64, after_seq: u64) -> Res<Vec<StreamEvent>> {
+        let db = self.db.lock().unwrap();
+        let mut stmt = db
+            .prepare("SELECT data FROM stream_events WHERE rid=?1 AND seq>?2 ORDER BY seq ASC LIMIT 1000")
+            .map_err(err)?;
+        let mut it = stmt.query(params![id, after_seq as i64]).map_err(err)?;
+        let mut out = Vec::new();
+        while let Some(row) = it.next().map_err(err)? {
+            if let Ok(ev) = serde_json::from_str::<StreamEvent>(&row.get::<_, String>(0).map_err(err)?) {
+                out.push(ev);
+            }
+        }
+        Ok(out)
     }
     pub fn search(&self, q: String, after: i64, through: i64) -> Res<Vec<i64>> {
         let db = self.db.lock().unwrap();
@@ -599,31 +815,89 @@ impl Store {
     pub fn sessions(&self, op: &str, id: i64, name: &str) -> Res<Vec<(i64, String, u64)>> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction().map_err(err)?;
+        let mut need_prune = false;
         match op {
             "clear" => {
+                tx.execute("DELETE FROM stream_events", []).map_err(err)?;
                 tx.execute("DELETE FROM live", []).map_err(err)?;
+                need_prune = true;
             }
             "save" => {
-                let n = tx
-                    .execute(
-                        "INSERT INTO saved SELECT ?,?,summary,body FROM live",
-                        params![now(), name],
-                    )
+                let sid = now();
+                let mut stmt = tx
+                    .prepare("SELECT id, summary, body FROM live ORDER BY id ASC")
                     .map_err(err)?;
-                if n == 0 {
+                let rows: Vec<(i64, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(err)?;
+                drop(stmt);
+                if rows.is_empty() {
                     return Err("没有记录可保存".into());
+                }
+                let mut ev_stmt = tx
+                    .prepare("SELECT data FROM stream_events WHERE rid=?1 ORDER BY seq ASC LIMIT 5000")
+                    .map_err(err)?;
+                let mut ins = tx
+                    .prepare("INSERT INTO saved(sid, name, summary, body) VALUES(?1,?2,?3,?4)")
+                    .map_err(err)?;
+                for (rid, sum, body_str) in rows {
+                    let mut evs = Vec::new();
+                    let mut it = ev_stmt.query([rid]).map_err(err)?;
+                    while let Some(er) = it.next().map_err(err)? {
+                        if let Ok(ev) = serde_json::from_str::<StreamEvent>(&er.get::<_, String>(0).map_err(err)?) {
+                            evs.push(ev);
+                        }
+                    }
+                    let final_body = if evs.is_empty() {
+                        body_str
+                    } else if let Ok(mut rec) = serde_json::from_str::<Record>(&body_str) {
+                        rec.events = evs;
+                        serde_json::to_string(&rec).unwrap_or(body_str)
+                    } else {
+                        body_str
+                    };
+                    ins.execute(params![sid, name, sum, final_body]).map_err(err)?;
                 }
             }
             "load" => {
+                tx.execute("DELETE FROM stream_events", []).map_err(err)?;
                 tx.execute("DELETE FROM live", []).map_err(err)?;
-                let n=tx.execute("INSERT INTO live(summary,body) SELECT summary,body FROM saved WHERE sid=? ORDER BY rowid",[id]).map_err(err)?;
-                if n == 0 {
+                let mut stmt = tx
+                    .prepare("SELECT summary, body FROM saved WHERE sid=? ORDER BY rowid")
+                    .map_err(err)?;
+                let items: Vec<(String, String)> = stmt
+                    .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(err)?;
+                drop(stmt);
+                if items.is_empty() {
                     return Err("找不到会话".into());
+                }
+                for (sum, body_str) in items {
+                    tx.execute("INSERT INTO live(summary,body) VALUES(?1,?2)", params![sum, body_str])
+                        .map_err(err)?;
+                    let rid = tx.last_insert_rowid();
+                    if let Ok(rec) = serde_json::from_str::<Record>(&body_str) {
+                        if !rec.events.is_empty() {
+                            let mut ev_ins = tx
+                                .prepare("INSERT INTO stream_events(rid,seq,data) VALUES(?1,?2,?3)")
+                                .map_err(err)?;
+                            for ev in &rec.events {
+                                ev_ins
+                                    .execute(params![rid, ev.seq as i64, serde_json::to_string(ev).map_err(err)?])
+                                    .map_err(err)?;
+                            }
+                        }
+                    }
                 }
             }
             "remove" => {
                 tx.execute("DELETE FROM saved WHERE sid=?", [id])
                     .map_err(err)?;
+                need_prune = true;
             }
             "star" => {
                 tx.execute("UPDATE live SET summary=json_set(summary,'$.star',json(?1)), body=json_set(body,'$.row.star',json(?1)) WHERE id=?2",params![name,id]).map_err(err)?;
@@ -640,7 +914,224 @@ impl Store {
             .map_err(err)?
             .collect::<Result<_, _>>()
             .map_err(err)?;
+        drop(stmt);
+        drop(db);
+        if need_prune {
+            self.prune_orphan_blobs();
+        }
         Ok(v)
+    }
+    pub fn prune_orphan_blobs(&self) {
+        let Some(ref sd) = self.spill_dir else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(sd) else {
+            return;
+        };
+        let referenced: std::collections::HashSet<String> = {
+            let db = self.db.lock().unwrap();
+            let mut set = std::collections::HashSet::new();
+            for sql in [
+                "SELECT json_extract(body,'$.response.blob_path') FROM live WHERE json_extract(body,'$.response.blob_path') IS NOT NULL",
+                "SELECT json_extract(body,'$.response.blob_path') FROM saved WHERE json_extract(body,'$.response.blob_path') IS NOT NULL",
+            ] {
+                if let Ok(mut stmt) = db.prepare(sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        for p in rows.flatten() {
+                            if !p.is_empty() {
+                                set.insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+            set
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let path_str = path.to_string_lossy().to_string();
+            if !referenced.contains(&path_str) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    pub fn trim_live_to_capacity(&self) -> Res<usize> {
+        let max_records = self.capacity.read().unwrap().max_records as i64;
+        let removed = {
+            let db = self.db.lock().unwrap();
+            let max_id: Option<i64> = db
+                .query_row("SELECT max(id) FROM live", [], |r| r.get(0))
+                .ok()
+                .flatten();
+            if let Some(mid) = max_id {
+                if mid > max_records {
+                    let cutoff = mid - max_records;
+                    db.execute("DELETE FROM stream_events WHERE rid<=?1", [cutoff])
+                        .map_err(err)?;
+                    db.execute("DELETE FROM live WHERE id<=?1", [cutoff])
+                        .map_err(err)?
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        };
+        if removed > 0 {
+            self.prune_orphan_blobs();
+        }
+        Ok(removed)
+    }
+    pub fn storage_stats(&self) -> StorageStats {
+        let cap = self.capacity.read().unwrap().clone();
+        let db_bytes = self
+            .db_path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut blobs_bytes = 0u64;
+        let mut blobs_count = 0usize;
+        if let Some(ref sd) = self.spill_dir {
+            if let Ok(rd) = std::fs::read_dir(sd) {
+                for e in rd.flatten() {
+                    if let Ok(m) = e.metadata() {
+                        if m.is_file() {
+                            blobs_bytes += m.len();
+                            blobs_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let db = self.db.lock().unwrap();
+        let live_count: usize = db
+            .query_row("SELECT count(*) FROM live", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+        let saved_rows: usize = db
+            .query_row("SELECT count(*) FROM saved", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize;
+        let cutoff_ts = now().saturating_sub(cap.retention_days * 86_400_000);
+        let mut saved_sessions = 0usize;
+        let mut expired_sessions = 0usize;
+        if let Ok(mut stmt) = db.prepare("SELECT DISTINCT sid FROM saved") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                for sid in rows.flatten() {
+                    saved_sessions += 1;
+                    if (sid as u64) < cutoff_ts {
+                        expired_sessions += 1;
+                    }
+                }
+            }
+        }
+        drop(db);
+        let total_bytes = db_bytes + blobs_bytes;
+        let max_disk_bytes = cap.max_disk_mb * 1024 * 1024;
+        let over_capacity = total_bytes > max_disk_bytes || live_count >= cap.max_records;
+        let mut parts = Vec::new();
+        if total_bytes > max_disk_bytes {
+            parts.push(format!(
+                "已用存储 {:.1} MB 超过上限 {} MB（已保留手动快照，不会静默删除）",
+                total_bytes as f64 / (1024.0 * 1024.0),
+                cap.max_disk_mb
+            ));
+        }
+        if expired_sessions > 0 {
+            parts.push(format!(
+                "有 {expired_sessions} 个手动快照已超过 {} 天保留期限（需手动确认清理）",
+                cap.retention_days
+            ));
+        }
+        StorageStats {
+            live_count,
+            saved_sessions,
+            saved_rows,
+            db_bytes,
+            blobs_bytes,
+            blobs_count,
+            total_bytes,
+            max_disk_bytes,
+            over_capacity,
+            expired_sessions,
+            warning: parts.join("；"),
+        }
+    }
+    pub fn traffic_stats(&self) -> TrafficStats {
+        let db = self.db.lock().unwrap();
+        let mut out = TrafficStats::default();
+        let mut sources: std::collections::HashMap<String, (usize, usize, u64, u64)> =
+            std::collections::HashMap::new();
+        let mut domains: std::collections::HashMap<String, (usize, usize, u64, u64)> =
+            std::collections::HashMap::new();
+        let mut ms_sum = 0u64;
+        if let Ok(mut stmt) = db.prepare("SELECT summary, json_extract(body,'$.response.blob_path') FROM live") {
+            if let Ok(mut it) = stmt.query([]) {
+                while let Ok(Some(row)) = it.next() {
+                    let Ok(s) = row.get::<_, String>(0) else {
+                        continue;
+                    };
+                    let Ok(r) = serde_json::from_str::<Row>(&s) else {
+                        continue;
+                    };
+                    let blob: String = row.get::<_, Option<String>>(1).ok().flatten().unwrap_or_default();
+                    out.total += 1;
+                    out.total_bytes += r.size;
+                    ms_sum += r.ms;
+                    let is_err = r.status == 0 || r.status >= 400;
+                    if is_err {
+                        out.errors += 1;
+                    }
+                    if !r.business.is_empty() {
+                        out.business_errors += 1;
+                    }
+                    if r.protocol == "SSE" {
+                        out.sse_total += 1;
+                    } else if r.protocol == "WebSocket" {
+                        out.ws_total += 1;
+                    }
+                    if r.stream_state == "open" {
+                        out.active_streams += 1;
+                    }
+                    if !blob.is_empty() {
+                        out.large_spilled += 1;
+                    }
+                    let err_flag = usize::from(is_err || !r.business.is_empty());
+                    let se = sources.entry(r.source.clone()).or_default();
+                    se.0 += 1;
+                    se.1 += err_flag;
+                    se.2 += r.size;
+                    se.3 += r.ms;
+
+                    let host = reqwest::Url::parse(&r.url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(String::from))
+                        .unwrap_or_else(|| "未知域名".into());
+                    let de = domains.entry(host).or_default();
+                    de.0 += 1;
+                    de.1 += err_flag;
+                    de.2 += r.size;
+                    de.3 += r.ms;
+                }
+            }
+        }
+        out.avg_ms = if out.total > 0 { ms_sum / out.total as u64 } else { 0 };
+        let to_vec = |m: std::collections::HashMap<String, (usize, usize, u64, u64)>| {
+            let mut v: Vec<BucketStat> = m
+                .into_iter()
+                .map(|(name, (count, errors, bytes, ms))| BucketStat {
+                    name,
+                    count,
+                    errors,
+                    bytes,
+                    avg_ms: if count > 0 { ms / count as u64 } else { 0 },
+                })
+                .collect();
+            v.sort_by(|a, b| b.count.cmp(&a.count).then(b.bytes.cmp(&a.bytes)));
+            v
+        };
+        out.by_source = to_vec(sources);
+        out.top_domains = to_vec(domains).into_iter().take(25).collect();
+        out
     }
     pub fn count(&self) -> Res<i64> {
         self.db
