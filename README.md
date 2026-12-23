@@ -2,13 +2,13 @@
 
 Windows x64 桌面网络调试工具。基于 Tauri 2、Rust、React 19、TypeScript 与 Vite 构建，界面内嵌在桌面应用中，依赖系统 WebView2 运行，无需启动浏览器或独立开发服务器。
 
-**当前版本 v0.4.0** · [Releases 下载](https://github.com/qianyu296/FlowLens/releases) · [开发交接与迭代计划](docs/DEVELOPER_HANDOFF.md)
+**当前版本 v0.5.0** · [Releases 下载](https://github.com/qianyu296/FlowLens/releases) · [开发交接与迭代计划](docs/DEVELOPER_HANDOFF.md)
 
 ## 核心能力
 
 - **多来源同台调试与退出恢复**
   - **本机 Windows**：支持仅开本地监听（默认 `127.0.0.1:8866`）或经确认后临时接管当前用户系统代理；关闭窗口、停止来源或退出程序时自动恢复原代理设置（检测到 PAC 时拒绝覆盖）。
-  - **MuMu 模拟器**：自动定位 MuMuManager 与 ADB，支持多实例独立端口与反向映射，提供连接状态探测与断线重连/恢复。
+  - **MuMu 模拟器**：自动定位 MuMuManager 与 ADB，支持多实例独立端口与反向映射。已有 Root 授权时自动部署内置透明转发助手，捕获应用绕过系统代理的 TCP HTTP/HTTPS 连接。Root 不可用时自动使用兼容代理，停止和异常断开时自动恢复网络配置。
   - **手机与 POS（局域网）**：支持添加多个受控局域网测试设备 IPv4 来源，支持自定义设备别名、按来源独立暂停记录与视图切换。
 - **HTTPS 解析与本机证书**
   - 支持 **加密隧道**、**按域名解析**（精确域名与 `*.example.com` 通配符）以及 **全局解析 + 直通排除列表**（跳过证书固定域名），配置自动持久化。
@@ -29,12 +29,12 @@ Windows x64 桌面网络调试工具。基于 Tauri 2、Rust、React 19、TypeSc
 
 ## 安装与开始使用
 
-1. **安装运行**：从 [Releases](https://github.com/qianyu296/FlowLens/releases) 下载 `FlowLens_0.4.0_x64-setup.exe` 安装（安装包内已内置 `flowlens-cli.exe`）。应用数据位于 `%LOCALAPPDATA%\dev.flowlens.desktop\`。
+1. **安装运行**：从 [Releases](https://github.com/qianyu296/FlowLens/releases) 下载 `FlowLens_0.5.0_x64-setup.exe` 安装（安装包内已内置 `flowlens-cli.exe` 与 MuMu 透明转发助手）。应用数据位于 `%LOCALAPPDATA%\dev.flowlens.desktop\`。
 2. **接入流量**：
    - 本机调试：选择「接入设备」→「本机 Windows」，可手动配置代理或确认后接管系统代理；注意软件自身不自动串联已有上游代理或 TUN/VPN，同时开启系统级 TUN 代理软件时请留意端口/路由接管顺序。
-   - MuMu 模拟器：启动目标模拟器并开启 ADB 后，在「MuMu 模拟器」页扫描并接入实例。
+   - MuMu 模拟器：启动目标模拟器并开启 ADB 后，在「MuMu 模拟器」页扫描并接入实例。已有 Root 授权的 MuMu 自动捕获 Android 应用新建立的 TCP 80/443 连接，无需单独配置捕获模式或转发端口。
    - 手机 / POS：在「手机与 POS」填写设备局域网 IPv4，并将设备 Wi-Fi 代理指向电脑局域网 IP 与监听端口；测试完成后清除设备端代理。
-3. **开启 HTTPS 明文查看**：在「设置」中点击「一键安装信任」安装本机 CA，然后开启「按域名解析」或「全局解析」。忽略系统代理的应用、强证书固定（SSL Pinning）、HTTP/3 与非 HTTP 流量无法解密。
+3. **开启 HTTPS 明文查看**：在「设置」中点击「一键安装信任」安装本机 CA，然后开启「按域名解析」或「全局解析」。MuMu 应用还需要信任 FlowLens CA。透明接入覆盖新建立的 TCP HTTP/HTTPS 连接，已有 TLS 连接、强证书固定（SSL Pinning）、HTTP/3 与非 HTTP 流量存在解析限制。
 
 ## CLI 与 MCP Server
 
@@ -90,10 +90,11 @@ flowlens-cli resume
 
 ## 本机开发与构建
 
-环境要求：Windows x64、Node.js 22+、Rust stable、对应 Rust 目标（MSVC 或 GNU MinGW-w64）及 WebView2 Runtime。在仓库根目录运行：
+环境要求：Windows x64、Node.js 22+、Rust stable、对应 Rust 目标（MSVC 或 GNU MinGW-w64）及 WebView2 Runtime。构建支持 MuMu 透明抓包的安装包时需要 Go 1.23 或更新版本，助手由构建脚本交叉编译，安装包使用者不需要 Go。在仓库根目录运行：
 
 ```powershell
 npm ci
+./android-helper/build.ps1
 npm run tauri -- dev
 ```
 

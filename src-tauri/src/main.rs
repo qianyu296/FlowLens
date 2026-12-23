@@ -1098,7 +1098,10 @@ fn main() {
                     })
                     .await
                     {
-                        mon_devices.lock().unwrap().apply_health(results);
+                        let devices = mon_devices.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            devices.lock().unwrap().apply_health(results);
+                        }).await;
                     }
                 }
             });

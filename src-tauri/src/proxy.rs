@@ -24,12 +24,14 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+mod transparent;
 type Out = UnsyncBoxBody<Bytes, std::io::Error>;
 const LIMIT: usize = 512 * 1024;
 const MAX_SPILL_BYTES: u64 = 256 * 1024 * 1024;
 static BLOB_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct Server {
     pub addr: SocketAddr,
+    pub transparent_token: String,
     token: CancellationToken,
 }
 impl Drop for Server {
@@ -45,6 +47,7 @@ struct Context {
     db: Arc<Store>,
     client: reqwest::Client,
     token: CancellationToken,
+    transparent_token: String,
 }
 fn client() -> Res<reqwest::Client> {
     reqwest::Client::builder()
@@ -88,6 +91,7 @@ async fn listen_with(
     })?;
     let addr = listener.local_addr().map_err(err)?;
     let token = CancellationToken::new();
+    let transparent_token = crate::control::gen_token();
     let ctx = Context {
         db,
         source_key,
@@ -95,6 +99,7 @@ async fn listen_with(
         addr,
         client,
         token: token.clone(),
+        transparent_token: transparent_token.clone(),
     };
     tokio::spawn(async move {
         let limit = Arc::new(tokio::sync::Semaphore::new(256));
@@ -130,7 +135,7 @@ async fn listen_with(
             });
         }
     });
-    Ok(Server { addr, token })
+    Ok(Server { addr, token, transparent_token })
 }
 fn reply(code: u16, text: &str) -> Response<Out> {
     Response::builder()
@@ -175,6 +180,9 @@ fn is_ws_upgrade<B>(req: &Request<B>) -> bool {
 }
 async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, Infallible> {
     if req.uri().to_string() == "/ping" {
+        if req.headers().get("x-flowlens-transparent").is_some_and(|v| !c.source_key.starts_with("mu") || v.as_bytes() != c.transparent_token.as_bytes()) {
+            return Ok(reply(403, "Invalid capture session"));
+        }
         return Ok(reply(200, "FlowLens ready"));
     }
     let is_cert_req = req.method() == Method::GET
@@ -207,6 +215,30 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
     let Some(auth) = req.uri().authority().cloned() else {
         return Ok(reply(400, "Missing host"));
     };
+    if let Some(secret) = req.headers().get("x-flowlens-transparent") {
+        if !c.source_key.starts_with("mu") || secret.as_bytes() != c.transparent_token.as_bytes() {
+            return Ok(reply(403, "Invalid capture session"));
+        }
+        let Ok(destination) = auth.as_str().parse::<SocketAddr>() else {
+            return Ok(reply(400, "Missing original destination"));
+        };
+        if !matches!(destination.port(), 80 | 443) || destination.ip().is_loopback() || destination.ip().is_unspecified() || destination.ip().is_multicast() {
+            return Ok(reply(400, "Invalid original destination"));
+        }
+        let upgrade = hyper::upgrade::on(&mut req);
+        let cancel = c.token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                _ = async {
+                    if let Ok(io) = upgrade.await {
+                        transparent::serve(TokioIo::new(io), destination, c).await;
+                    }
+                } => {}
+            }
+        });
+        return Ok(reply(200, ""));
+    }
     let host = auth.host().trim_matches(['[', ']']).to_ascii_lowercase();
     let port = auth.port_u16().unwrap_or(443);
     if looped(&host, port, &c) || auth.as_str().contains('@') {
@@ -241,61 +273,7 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
         tokio::spawn(async move {
             let work = async {
                 let Ok(io) = upgrade.await else { return };
-                let io = match timeout(Duration::from_secs(15), tls.accept(TokioIo::new(io))).await
-                {
-                    Ok(Ok(io)) => io,
-                    Err(_) => {
-                        rec.row.note = "TLS 握手超时，客户端未完成连接".into();
-                        rec.row.ms = start.elapsed().as_millis() as u64;
-                        if !c.db.is_paused(&c.source_key) {
-                            c.db.record(rec)
-                        }
-                        return;
-                    }
-                    Ok(Err(e)) => {
-                        let msg = e.to_string();
-                        rec.row.note = if msg.contains("AlertReceived")
-                            || msg.contains("UnknownCa")
-                            || msg.contains("CertificateUnknown")
-                            || msg.contains("BadCertificate")
-                            || msg.contains("unexpected eof")
-                        {
-                            format!("TLS 握手被客户端拒绝（未信任证书或存在证书固定） · {msg}")
-                        } else {
-                            format!("TLS 握手失败 · {msg}")
-                        };
-                        rec.row.ms = start.elapsed().as_millis() as u64;
-                        if !c.db.is_paused(&c.source_key) {
-                            c.db.record(rec)
-                        }
-                        return;
-                    }
-                };
-                let service = service_fn(move |req: Request<Incoming>| {
-                    let path = req
-                        .uri()
-                        .path_and_query()
-                        .map(|p| p.as_str())
-                        .unwrap_or("/");
-                    let url = format!("https://{auth}{path}");
-                    let ws_url = format!("wss://{auth}{path}");
-                    let ctx = c.clone();
-                    let ok = path.starts_with('/') && ctx.db.tls.read().unwrap().should_inspect(&host);
-                    async move {
-                        Ok::<_, Infallible>(if ok {
-                            if is_ws_upgrade(&req) {
-                                websocket_proxy(req, ctx, ws_url, true).await
-                            } else {
-                                forward(req, ctx, url).await
-                            }
-                        } else {
-                            reply(421, "Reconnect")
-                        })
-                    }
-                });
-                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection_with_upgrades(TokioIo::new(io), service)
-                    .await;
+                serve_inspected_tls(TokioIo::new(io), c, host, auth.to_string(), tls, rec, start).await;
             };
             tokio::select! {_=cancel.cancelled()=>{},_=work=>{}}
         });
@@ -325,6 +303,69 @@ async fn entry(mut req: Request<Incoming>, c: Context) -> Result<Response<Out>, 
         });
     }
     Ok(reply(200, ""))
+}
+
+async fn serve_inspected_tls<S>(
+    io: S,
+    c: Context,
+    host: String,
+    authority: String,
+    tls: tokio_rustls::TlsAcceptor,
+    mut rec: Record,
+    start: Instant,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let io = match timeout(Duration::from_secs(15), tls.accept(io)).await {
+        Ok(Ok(io)) => io,
+        Err(_) => {
+            rec.row.note = "TLS 握手超时，客户端未完成连接".into();
+            rec.row.ms = start.elapsed().as_millis() as u64;
+            if !c.db.is_paused(&c.source_key) {
+                c.db.record(rec)
+            }
+            return;
+        }
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            rec.row.note = if msg.contains("AlertReceived")
+                || msg.contains("UnknownCa")
+                || msg.contains("CertificateUnknown")
+                || msg.contains("BadCertificate")
+                || msg.contains("unexpected eof")
+            {
+                format!("TLS 握手被客户端拒绝（未信任证书或存在证书固定） · {msg}")
+            } else {
+                format!("TLS 握手失败 · {msg}")
+            };
+            rec.row.ms = start.elapsed().as_millis() as u64;
+            if !c.db.is_paused(&c.source_key) {
+                c.db.record(rec)
+            }
+            return;
+        }
+    };
+    let service = service_fn(move |req: Request<Incoming>| {
+        let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let url = format!("https://{authority}{path}");
+        let ws_url = format!("wss://{authority}{path}");
+        let ctx = c.clone();
+        let ok = path.starts_with('/') && ctx.db.tls.read().unwrap().should_inspect(&host);
+        async move {
+            Ok::<_, Infallible>(if ok {
+                if is_ws_upgrade(&req) {
+                    websocket_proxy(req, ctx, ws_url, true).await
+                } else {
+                    forward(req, ctx, url).await
+                }
+            } else {
+                reply(421, "Reconnect")
+            })
+        }
+    });
+    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+        .serve_connection_with_upgrades(TokioIo::new(io), service)
+        .await;
 }
 
 fn headers(map: &HeaderMap) -> Vec<(String, String)> {

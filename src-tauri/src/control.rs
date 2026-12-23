@@ -41,7 +41,7 @@ impl Drop for ControlServer {
     }
 }
 
-fn gen_token() -> String {
+pub(crate) fn gen_token() -> String {
     let mut out = String::with_capacity(64);
     for i in 0u64..4 {
         let v = RandomState::new().hash_one(i ^ now());

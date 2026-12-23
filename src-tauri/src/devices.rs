@@ -12,6 +12,7 @@ use std::{
 };
 use windows_sys::Win32::Networking::WinInet::*;
 use winreg::{enums::*, RegKey};
+mod mumu_transparent;
 
 #[derive(Serialize, Clone)]
 pub struct Instance {
@@ -78,7 +79,9 @@ fn run(app: &str, args: &[&str]) -> Res<String> {
     }
     let out = child.wait_with_output().map_err(err)?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().into());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = stderr.trim();
+        return Err(if message.is_empty() { format!("{app} 执行失败（{}）", out.status) } else { message.to_string() });
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().into())
 }
@@ -145,7 +148,7 @@ fn notify() {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Snapshot {
     Windows {
         server: Option<String>,
@@ -157,6 +160,8 @@ enum Snapshot {
         old: String,
         remote: u16,
         local: u16,
+        #[serde(default)]
+        transparent: Option<mumu_transparent::Session>,
     },
 }
 fn read_value<T: winreg::types::FromRegValue>(k: &RegKey, n: &str) -> Res<Option<T>> {
@@ -188,19 +193,45 @@ fn unmap(addr: &str, remote: u16, local: u16) -> Res<()> {
     }
     Ok(())
 }
+fn mapped(addr: &str, remote: u16, local: u16) -> bool {
+    let r = format!("tcp:{remote}");
+    let l = format!("tcp:{local}");
+    adb(addr, &["reverse", "--list"]).is_ok_and(|out| out.lines().any(|s| {
+        s.split_whitespace().collect::<Vec<_>>().ends_with(&[r.as_str(), l.as_str()])
+    }))
+}
+fn map_stable(addr: &str, local: u16, preferred: Option<u16>) -> Res<u16> {
+    let l = format!("tcp:{local}");
+    if let Some(remote) = preferred {
+        let r = format!("tcp:{remote}");
+        if adb(addr, &["reverse", "--no-rebind", &r, &l]).is_ok() && mapped(addr, remote, local) {
+            return Ok(remote);
+        }
+    }
+    adb(addr, &["reverse", "--no-rebind", "tcp:0", &l])?.parse().map_err(err)
+}
 fn probe_http(addr: &str, remote: u16) -> Res<()> {
     let probe = format!(
         "(printf 'GET /ping HTTP/1.0\\r\\n\\r\\n'; sleep 1) | nc -w 3 -W 4 127.0.0.1 {remote}"
     );
-    if !adb(addr, &["shell", &probe])?.contains("FlowLens ready") {
-        return Err("模拟器 HTTP 探测失败".into());
+    let mut last_error = String::new();
+    for attempt in 0..3 {
+        match adb(addr, &["shell", &probe]) {
+            Ok(response) if response.contains("FlowLens ready") => return Ok(()),
+            Ok(_) => last_error = "未收到代理就绪响应".into(),
+            Err(e) => last_error = e,
+        }
+        if attempt != 2 { std::thread::sleep(std::time::Duration::from_millis(250)); }
     }
-    Ok(())
+    Err(format!("模拟器 HTTP 探测失败 · {last_error}"))
 }
 fn safe_proxy(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || ".:-_[]".contains(c))
+}
+fn same_proxy_value(a: &str, b: &str) -> bool {
+    a == b || (matches!(a, "null" | ":0") && matches!(b, "null" | ":0"))
 }
 fn restore(dir: &Path, name: &str) -> Res<()> {
     let file = dir.join(format!("restore-{name}.json"));
@@ -234,8 +265,12 @@ fn restore(dir: &Path, name: &str) -> Res<()> {
             old,
             remote,
             local,
+            transparent,
         } => {
             let addr = connect(index)?;
+            if let Some(session) = transparent {
+                session.remove(&addr, remote, &old)?;
+            }
             if owns(&get_proxy(&addr)?, remote) {
                 if !safe_proxy(&old) {
                     return Err("原代理值异常".into());
@@ -325,7 +360,7 @@ pub fn probe_source(dir: &Path, key_name: &str, local_port: u16, system: bool) -
         let snap = fs::read(&file)
             .ok()
             .and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok());
-        let Some(Snapshot::MuMu { remote, local, .. }) = snap else {
+        let Some(Snapshot::MuMu { remote, local, transparent, .. }) = snap else {
             return (
                 "disconnected".into(),
                 "缺少模拟器代理快照，请重新接入".into(),
@@ -347,25 +382,21 @@ pub fn probe_source(dir: &Path, key_name: &str, local_port: u16, system: bool) -
             );
         };
         let addr = format!("127.0.0.1:{}", inst.port);
-        let r = format!("tcp:{remote}");
-        let l = format!("tcp:{local}");
-        let mapped = adb(&addr, &["reverse", "--list"])
-            .ok()
-            .is_some_and(|out| {
-                out.lines().any(|s| {
-                    s.split_whitespace()
-                        .collect::<Vec<_>>()
-                        .ends_with(&[r.as_str(), l.as_str()])
-                })
-            });
-        if !mapped {
+        if !mapped(&addr, remote, local) {
             return (
                 "disconnected".into(),
-                "ADB 反向通道已断开（模拟器可能已重启），请重新接入".into(),
+                "ADB 反向通道已断开".into(),
             );
         }
+        let mode = match &transparent {
+            Some(session) => match session.ready(&addr) {
+                Ok(state) => mumu_transparent::status_text(&state),
+                Err(_) => return ("disconnected".into(), "MuMu 透明转发已停止".into()),
+            },
+            None => "兼容抓包（系统代理）".into(),
+        };
         match get_proxy(&addr) {
-            Ok(cur) if owns(&cur, remote) => return ("ready".into(), String::new()),
+            Ok(cur) if owns(&cur, remote) => return ("ready".into(), mode),
             Ok(_) => {
                 return (
                     "disconnected".into(),
@@ -381,6 +412,36 @@ pub fn probe_source(dir: &Path, key_name: &str, local_port: u16, system: bool) -
         }
     }
     ("ready".into(), String::new())
+}
+
+fn repair_mumu(dir: &Path, key_name: &str, active_port: u16) -> Res<String> {
+    let file = dir.join(format!("restore-{key_name}.json"));
+    let Snapshot::MuMu { index, remote, local, old, transparent } = serde_json::from_slice(&fs::read(file).map_err(err)?).map_err(err)? else {
+        return Err("缺少 MuMu 恢复信息".into());
+    };
+    if local != active_port { return Err("MuMu 来源已变更".into()); }
+    let addr = connect(index)?;
+    let cur = get_proxy(&addr)?;
+    let needs_transparent = transparent.as_ref().is_some_and(|session| session.ready(&addr).is_err());
+    if !owns(&cur, remote) && !(needs_transparent && same_proxy_value(&cur, &old)) {
+        return Err("模拟器代理已被外部修改".into());
+    }
+    if !mapped(&addr, remote, local) {
+        adb(&addr, &["reverse", "--no-rebind", &format!("tcp:{remote}"), &format!("tcp:{local}")])?;
+    }
+    probe_http(&addr, remote)?;
+    let reason = if let Some(session) = transparent {
+        let state = if needs_transparent { session.restart(&addr, remote, &old)? } else { session.ready(&addr)? };
+        mumu_transparent::status_text(&state)
+    } else {
+        "兼容抓包（系统代理）".into()
+    };
+    let cur = get_proxy(&addr)?;
+    if !owns(&cur, remote) {
+        if !same_proxy_value(&cur, &old) { return Err("模拟器代理已被外部修改".into()); }
+        adb(&addr, &["shell", "settings", "put", "global", "http_proxy", &format!("127.0.0.1:{remote}")])?;
+    }
+    Ok(reason)
 }
 impl Devices {
     pub fn pending(&self) -> Vec<String> {
@@ -425,8 +486,14 @@ impl Devices {
             .collect()
     }
     pub fn apply_health(&mut self, updates: Vec<(String, String, String, u64)>) {
-        for (k, status, reason, checked_at) in updates {
-            if let Some((_, dev)) = self.active.get_mut(&k) {
+        for (k, mut status, mut reason, checked_at) in updates {
+            if let Some((server, dev)) = self.active.get_mut(&k) {
+                if status == "disconnected" && k.starts_with("mu") && (reason == "ADB 反向通道已断开" || reason == "MuMu 透明转发已停止") {
+                    match repair_mumu(&self.dir, &k, server.addr.port()) {
+                        Ok(mode) => { status = "ready".into(); reason = mode; }
+                        Err(e) => reason = format!("{reason} · 自动恢复失败：{e}"),
+                    }
+                }
                 dev.status = status;
                 dev.reason = reason;
                 dev.checked_at = checked_at;
@@ -482,7 +549,8 @@ impl Devices {
         let file = self.dir.join(format!("restore-{name}.json"));
         let save =
             |s: Snapshot| fs::write(&file, serde_json::to_vec(&s).map_err(err)?).map_err(err);
-        let setup = || -> Res<()> {
+        let mut reason = String::new();
+        let mut setup = || -> Res<()> {
             if name == "local" && system {
                 let k = key()?;
                 if read_value::<String>(&k, "AutoConfigURL")?.is_some_and(|s| !s.is_empty()) {
@@ -507,22 +575,41 @@ impl Devices {
                 if !safe_proxy(&old) {
                     return Err("请先检查模拟器原代理设置".into());
                 }
-                let remote = adb(
-                    &addr,
-                    &["reverse", "--no-rebind", "tcp:0", &format!("tcp:{port}")],
-                )?
-                .parse::<u16>()
-                .map_err(err)?;
-                if let Err(e) = save(Snapshot::MuMu {
+                let preferred_file = self.dir.join(format!("mumu-port-{index}.txt"));
+                let preferred = fs::read_to_string(&preferred_file).ok().and_then(|s| s.trim().parse().ok());
+                let remote = map_stable(&addr, port, preferred)?;
+                let old = if owns(&old, remote) { "null".into() } else { old };
+                let mut snapshot = Snapshot::MuMu {
                     index,
-                    old,
+                    old: old.clone(),
                     remote,
                     local: port,
-                }) {
+                    transparent: None,
+                };
+                if let Err(e) = save(snapshot.clone()) {
                     let _ = unmap(&addr, remote, port);
                     return Err(e);
                 }
+                let _ = fs::write(preferred_file, remote.to_string());
                 probe_http(&addr, remote)?;
+                if mumu_transparent::available(&addr) {
+                    let session = mumu_transparent::Session { token: server.transparent_token.clone() };
+                    if let Snapshot::MuMu { transparent, .. } = &mut snapshot {
+                        *transparent = Some(session.clone());
+                    }
+                    save(snapshot.clone())?;
+                    match session.deploy(&addr).and_then(|_| session.start(&addr, remote, &old)) {
+                        Ok(state) => reason = mumu_transparent::status_text(&state),
+                        Err(e) => {
+                            session.remove(&addr, remote, &old)?;
+                            if let Snapshot::MuMu { transparent, .. } = &mut snapshot { *transparent = None; }
+                            save(snapshot.clone())?;
+                            reason = format!("兼容抓包（透明接入未就绪：{e}）");
+                        }
+                    }
+                } else {
+                    reason = "兼容抓包（MuMu 未授权 Root）".into();
+                }
                 adb(
                     &addr,
                     &[
@@ -551,7 +638,7 @@ impl Devices {
             addr: server.addr.to_string(),
             system,
             status: "ready".into(),
-            reason: String::new(),
+            reason,
             checked_at: crate::store::now(),
         };
         self.active.insert(name.into(), (server, d));

@@ -1356,7 +1356,7 @@ export default function App() {
           text: JSON.stringify({
             log: {
               version: "1.2",
-              creator: { name: "FlowLens", version: "0.4.0" },
+              creator: { name: "FlowLens", version: "0.5.0" },
               entries: prepared,
             },
           }),
@@ -2298,7 +2298,7 @@ export default function App() {
         <span className="sep" />
         <button onClick={openSettings}>
           {update?.has_update && <span className={skin.inlineDot} />}
-          FlowLens 0.4.0{update?.has_update ? " · 有更新" : ""}
+          FlowLens 0.5.0{update?.has_update ? " · 有更新" : ""}
         </button>
       </footer>
       {note && !dialog && <div id="toast">{note}</div>}
@@ -2389,7 +2389,7 @@ export default function App() {
                               ? "手动代理监听中"
                               : key.startsWith("lan")
                                 ? "仅允许指定设备"
-                                : "ADB 反向通道已接入"}
+                                : d.reason || "ADB 反向通道已接入"}
                         {d.checked_at
                           ? ` · 检查于 ${new Date(d.checked_at).toLocaleTimeString()}`
                           : ""}
@@ -2742,7 +2742,7 @@ export default function App() {
                 <span>
                   <b>
                     {update?.has_update && <span className={skin.inlineDot} />}
-                    FlowLens v{update?.current_version || "0.4.0"}
+                    FlowLens v{update?.current_version || "0.5.0"}
                     {update?.current_commit &&
                     update.current_commit !== "unknown"
                       ? ` · ${update.current_commit}`
